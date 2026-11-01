@@ -2,6 +2,8 @@ use std::ffi::c_int;
 use std::ptr;
 use std::sync::Arc;
 
+use futures_util::TryFutureExt as _;
+
 use crate::client::conn;
 use crate::rt::Executor as _;
 
@@ -25,6 +27,7 @@ pub struct hyper_clientconn_options {
     http1_allow_obsolete_multiline_headers_in_responses: bool,
     http1_preserve_header_case: bool,
     http1_preserve_header_order: bool,
+    #[cfg(feature = "http2")]
     http2: bool,
     /// Use a `Weak` to prevent cycles.
     exec: WeakExec,
@@ -93,9 +96,15 @@ ffi_fn! {
     /// To avoid a memory leak, the task must eventually be consumed by
     /// `hyper_task_free`, or taken ownership of by `hyper_executor_push`
     /// without subsequently being given back by `hyper_executor_poll`.
+    ///
+    /// This returns `NULL` if `options` has no live executor set with
+    /// `hyper_clientconn_options_exec`, as nothing would drive the connection.
     fn hyper_clientconn_handshake(io: *mut hyper_io, options: *mut hyper_clientconn_options) -> *mut hyper_task {
         let options = non_null! { Box::from_raw(options) ?= ptr::null_mut() };
         let io = non_null! { Box::from_raw(io) ?= ptr::null_mut() };
+        if !options.exec.is_alive() {
+            return ptr::null_mut();
+        }
 
         Box::into_raw(hyper_task::boxed(async move {
             #[cfg(feature = "http2")]
@@ -105,9 +114,7 @@ ffi_fn! {
                     .handshake::<_, crate::body::Incoming>(io)
                     .await
                     .map(|(tx, conn)| {
-                        options.exec.execute(Box::pin(async move {
-                            let _ = conn.await;
-                        }));
+                        options.exec.execute(conn);
                         hyper_clientconn { tx: Tx::Http2(tx) }
                     });
                 }
@@ -120,9 +127,7 @@ ffi_fn! {
                 .handshake::<_, crate::body::Incoming>(io)
                 .await
                 .map(|(tx, conn)| {
-                    options.exec.execute(Box::pin(async move {
-                        let _ = conn.await;
-                    }));
+                    options.exec.execute(conn);
                     hyper_clientconn { tx: Tx::Http1(tx) }
                 })
         }))
@@ -147,16 +152,13 @@ ffi_fn! {
         // Update request with original-case map of headers
         req.finalize_request();
 
-        let fut = match &mut non_null! { &mut *conn ?= ptr::null_mut() }.tx {
-            Tx::Http1(tx) => futures_util::future::Either::Left(tx.send_request(req.0)),
-            Tx::Http2(tx) => futures_util::future::Either::Right(tx.send_request(req.0)),
+        let task = match &mut non_null! { &mut *conn ?= ptr::null_mut() }.tx {
+            Tx::Http1(tx) => hyper_task::boxed(tx.send_request(req.0).map_ok(hyper_response::wrap)),
+            #[cfg(feature = "http2")]
+            Tx::Http2(tx) => hyper_task::boxed(tx.send_request(req.0).map_ok(hyper_response::wrap)),
         };
 
-        let fut = async move {
-            fut.await.map(hyper_response::wrap)
-        };
-
-        Box::into_raw(hyper_task::boxed(fut))
+        Box::into_raw(task)
     } ?= std::ptr::null_mut()
 }
 
@@ -187,6 +189,7 @@ ffi_fn! {
             http1_allow_obsolete_multiline_headers_in_responses: false,
             http1_preserve_header_case: false,
             http1_preserve_header_order: false,
+            #[cfg(feature = "http2")]
             http2: false,
             exec: WeakExec::new(),
         }))
@@ -252,8 +255,7 @@ ffi_fn! {
 
         #[cfg(not(feature = "http2"))]
         {
-            drop(opts);
-            drop(enabled);
+            let _ = (opts, enabled);
             hyper_code::HYPERE_FEATURE_NOT_ENABLED
         }
     }
