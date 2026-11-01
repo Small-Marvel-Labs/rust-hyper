@@ -155,7 +155,7 @@ where
     }
 
     pub(crate) fn can_buffer(&self) -> bool {
-        self.flush_pipeline || self.write_buf.can_buffer()
+        self.write_buf.can_buffer()
     }
 
     pub(crate) fn consume_leading_lines(&mut self) {
@@ -190,11 +190,12 @@ where
                     h1_max_headers: parse_ctx.h1_max_headers,
                     h1_max_header_size: parse_ctx.h1_max_header_size,
                     preserve_header_case: parse_ctx.preserve_header_case,
-                    #[cfg(feature = "ffi")]
                     preserve_header_order: parse_ctx.preserve_header_order,
                     h09_responses: parse_ctx.h09_responses,
                     #[cfg(feature = "client")]
                     on_informational: parse_ctx.on_informational,
+                    #[cfg(feature = "client")]
+                    expect_continue: parse_ctx.expect_continue,
                 },
             )? {
                 debug!("parsed {} headers", msg.head.headers.len());
@@ -232,12 +233,11 @@ where
         self.read_blocked = false;
         // Get the next amount to allocate, but make sure we don't go over
         // the max read buf size configured.
-        let next = cmp::min(
-            self.read_buf_strategy.next(),
-            self.read_buf_strategy
-                .max()
-                .saturating_sub(self.read_buf.len()),
-        );
+        let permitted = self
+            .read_buf_strategy
+            .max()
+            .saturating_sub(self.read_buf.len());
+        let next = cmp::min(self.read_buf_strategy.next(), permitted);
         if self.read_buf_remaining_mut() < next {
             self.read_buf.reserve(next);
         }
@@ -245,7 +245,8 @@ where
         // SAFETY: ReadBuf and poll_read promise not to set any uninitialized
         // bytes onto `dst`.
         let dst = unsafe { self.read_buf.chunk_mut().as_uninit_slice_mut() };
-        let mut buf = ReadBuf::uninit(dst);
+        let dst_len = cmp::min(dst.len(), permitted);
+        let mut buf = ReadBuf::uninit(&mut dst[..dst_len]);
         match Pin::new(&mut self.io).poll_read(cx, buf.unfilled()) {
             Poll::Ready(Ok(())) => {
                 let n = buf.filled().len();
@@ -276,9 +277,19 @@ where
     }
 
     pub(crate) fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if self.flush_pipeline && !self.read_buf.is_empty() {
+        if self.flush_pipeline
+            && !self.read_buf.is_empty()
+            && !self.read_blocked
+            && self.write_buf.can_buffer()
+        {
             Poll::Ready(Ok(()))
-        } else if self.write_buf.remaining() == 0 {
+        } else {
+            self.poll_flush_force(cx)
+        }
+    }
+
+    pub(crate) fn poll_flush_force(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.write_buf.remaining() == 0 {
             Pin::new(&mut self.io).poll_flush(cx)
         } else {
             if let WriteStrategy::Flatten = self.write_buf.strategy {
@@ -335,7 +346,7 @@ where
     }
 
     pub(crate) fn poll_shutdown(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        ready!(self.poll_flush(cx))?;
+        ready!(self.poll_flush_force(cx))?;
         Pin::new(&mut self.io).poll_shutdown(cx)
     }
 
@@ -723,11 +734,12 @@ mod tests {
                 h1_max_headers: None,
                 h1_max_header_size: None,
                 preserve_header_case: false,
-                #[cfg(feature = "ffi")]
                 preserve_header_order: false,
                 h09_responses: false,
                 #[cfg(feature = "client")]
                 on_informational: &mut None,
+                #[cfg(feature = "client")]
+                expect_continue: &mut None,
             };
             assert!(buffered
                 .parse::<ClientTransaction>(cx, &mut parse_ctx)

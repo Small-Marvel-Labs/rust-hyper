@@ -23,7 +23,7 @@ use crate::body::DecodedLength;
 use crate::common::time::Time;
 use crate::headers;
 use crate::proto::{BodyLength, MessageHead};
-#[cfg(feature = "server")]
+#[cfg(any(feature = "client", feature = "server"))]
 use crate::rt::Sleep;
 
 const H2_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
@@ -51,7 +51,12 @@ where
         Conn {
             io: Buffered::new(io),
             state: State {
-                allow_half_close: false,
+                announce_close: true,
+                #[cfg(feature = "server")]
+                half_closed: None,
+                #[cfg(feature = "client")]
+                relay_half_close: None,
+                write_shut_down: false,
                 cached_headers: None,
                 error: None,
                 keep_alive: KA::Busy,
@@ -66,16 +71,24 @@ where
                 #[cfg(feature = "server")]
                 h1_header_read_timeout_running: false,
                 #[cfg(feature = "server")]
+                h1_header_read_timeout_on_first_byte: false,
+                #[cfg(feature = "server")]
                 date_header: true,
                 #[cfg(feature = "server")]
                 timer: Time::Empty,
                 preserve_header_case: false,
-                #[cfg(feature = "ffi")]
                 preserve_header_order: false,
                 title_case_headers: false,
                 h09_responses: false,
                 #[cfg(feature = "client")]
                 on_informational: None,
+                #[cfg(feature = "client")]
+                expect_continue: None,
+                record_response_chunks: false,
+                auto_continue: true,
+                held_body: None,
+                preserve_chunks: false,
+                preserve_response_version: false,
                 notify_read: false,
                 reading: Reading::Init,
                 writing: Writing::Init,
@@ -84,6 +97,10 @@ where
                 // If they tell us otherwise, we'll downgrade in `read_head`.
                 version: Version::HTTP_11,
                 allow_trailer_fields: false,
+                // A client writes request trailers as the body gave them; only a
+                // server gates them (on `TE: trailers` / the `Trailer` header)
+                // unless made permissive.
+                permissive_trailers: !T::is_server(),
             },
             _marker: PhantomData,
         }
@@ -124,11 +141,39 @@ where
         self.state.title_case_headers = true;
     }
 
+    /// Preserves both the original spelling *and* the original order of headers
+    /// (repeated names interleaved as received): both are what "as received"
+    /// means for a proxy, and the widely used builders only expose this switch.
     pub(crate) fn set_preserve_header_case(&mut self) {
         self.state.preserve_header_case = true;
+        self.state.preserve_header_order = true;
     }
 
-    #[cfg(feature = "ffi")]
+    #[cfg(feature = "server")]
+    pub(crate) fn set_permissive_trailers(&mut self) {
+        self.state.permissive_trailers = true;
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn disable_auto_continue(&mut self) {
+        self.state.auto_continue = false;
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn set_preserve_chunks(&mut self) {
+        self.state.preserve_chunks = true;
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn set_preserve_response_version(&mut self) {
+        self.state.preserve_response_version = true;
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn set_quiet_close(&mut self) {
+        self.state.announce_close = false;
+    }
+    #[cfg(feature = "client")]
     pub(crate) fn set_preserve_header_order(&mut self) {
         self.state.preserve_header_order = true;
     }
@@ -152,8 +197,13 @@ where
     }
 
     #[cfg(feature = "server")]
+    pub(crate) fn set_http1_header_read_timeout_on_first_byte(&mut self, val: bool) {
+        self.state.h1_header_read_timeout_on_first_byte = val;
+    }
+
+    #[cfg(feature = "server")]
     pub(crate) fn set_allow_half_close(&mut self) {
-        self.state.allow_half_close = true;
+        self.state.half_closed = Some(crate::ext::ReadClosed::default());
     }
 
     #[cfg(feature = "server")]
@@ -213,6 +263,31 @@ where
         read_buf.len() >= 24 && read_buf[..24] == *H2_PREFACE
     }
 
+    #[cfg(feature = "server")]
+    fn arm_h1_header_read_timeout(&mut self) {
+        if self.state.h1_header_read_timeout_running
+            || (self.state.h1_header_read_timeout_on_first_byte && self.io.read_buf().is_empty())
+        {
+            return;
+        }
+        let Some(h1_header_read_timeout) = self.state.h1_header_read_timeout else {
+            return;
+        };
+        let deadline = self.state.timer.now() + h1_header_read_timeout;
+        self.state.h1_header_read_timeout_running = true;
+        match &mut self.state.h1_header_read_timeout_fut {
+            Some(h1_header_read_timeout_fut) => {
+                trace!("resetting h1 header read timeout timer");
+                self.state.timer.reset(h1_header_read_timeout_fut, deadline);
+            }
+            None => {
+                trace!("setting h1 header read timeout timer");
+                self.state.h1_header_read_timeout_fut =
+                    Some(self.state.timer.sleep_until(deadline));
+            }
+        }
+    }
+
     pub(super) fn poll_read_head(
         &mut self,
         cx: &mut Context<'_>,
@@ -221,25 +296,9 @@ where
         trace!("Conn::read_head");
 
         #[cfg(feature = "server")]
-        if !self.state.h1_header_read_timeout_running {
-            if let Some(h1_header_read_timeout) = self.state.h1_header_read_timeout {
-                let deadline = self.state.timer.now() + h1_header_read_timeout;
-                self.state.h1_header_read_timeout_running = true;
-                match &mut self.state.h1_header_read_timeout_fut {
-                    Some(h1_header_read_timeout_fut) => {
-                        trace!("resetting h1 header read timeout timer");
-                        self.state.timer.reset(h1_header_read_timeout_fut, deadline);
-                    }
-                    None => {
-                        trace!("setting h1 header read timeout timer");
-                        self.state.h1_header_read_timeout_fut =
-                            Some(self.state.timer.sleep_until(deadline));
-                    }
-                }
-            }
-        }
+        self.arm_h1_header_read_timeout();
 
-        let msg = match self.io.parse::<T>(
+        let mut msg = match self.io.parse::<T>(
             cx,
             &mut ParseContext {
                 cached_headers: &mut self.state.cached_headers,
@@ -248,16 +307,19 @@ where
                 h1_max_headers: self.state.h1_max_headers,
                 h1_max_header_size: self.state.h1_max_header_size,
                 preserve_header_case: self.state.preserve_header_case,
-                #[cfg(feature = "ffi")]
                 preserve_header_order: self.state.preserve_header_order,
                 h09_responses: self.state.h09_responses,
                 #[cfg(feature = "client")]
                 on_informational: &mut self.state.on_informational,
+                #[cfg(feature = "client")]
+                expect_continue: &mut self.state.expect_continue,
             },
         ) {
             Poll::Ready(Ok(msg)) => msg,
             Poll::Ready(Err(e)) => return self.on_read_head_error(e),
             Poll::Pending => {
+                #[cfg(feature = "server")]
+                self.arm_h1_header_read_timeout();
                 #[cfg(feature = "server")]
                 if self.state.h1_header_read_timeout_running {
                     if let Some(h1_header_read_timeout_fut) =
@@ -293,6 +355,10 @@ where
         #[cfg(feature = "client")]
         {
             self.state.on_informational = None;
+            if self.state.expect_continue.take().is_some() {
+                debug!("final response before 100 Continue; not sending the request body");
+                self.state.close_write();
+            }
         }
 
         self.state.busy();
@@ -305,6 +371,29 @@ where
             Wants::EMPTY
         };
 
+        let raw_trailers =
+            if self.state.preserve_header_case && msg.decode == DecodedLength::CHUNKED {
+                let raw = crate::ext::RawTrailers::default();
+                let spacing = crate::ext::TrailerSpacing::default();
+                msg.head.extensions.insert(raw.clone());
+                msg.head.extensions.insert(spacing.clone());
+                Some((raw, spacing))
+            } else {
+                None
+            };
+        #[cfg(feature = "server")]
+        if let Some(half_closed) = &self.state.half_closed {
+            msg.head.extensions.insert(half_closed.clone());
+        }
+        let raw_chunks = if self.state.records_chunks::<T>() && msg.decode == DecodedLength::CHUNKED
+        {
+            let raw = crate::ext::RawChunks::default();
+            msg.head.extensions.insert(raw.clone());
+            Some(raw)
+        } else {
+            None
+        };
+
         if msg.decode == DecodedLength::ZERO {
             if msg.expect_continue {
                 debug!("ignoring expect-continue since body is empty");
@@ -315,19 +404,19 @@ where
             }
         } else if msg.expect_continue && msg.head.version.gt(&Version::HTTP_10) {
             let h1_max_header_size = self.state.h1_max_header_size;
-            self.state.reading = Reading::Continue(Decoder::new(
-                msg.decode,
-                self.state.h1_max_headers,
-                h1_max_header_size,
-            ));
+            let decoder = Decoder::new(msg.decode, self.state.h1_max_headers, h1_max_header_size)
+                .with_raw_trailers(raw_trailers)
+                .with_raw_chunks(raw_chunks);
+            self.state.held_body = Some(decoder.clone());
+            self.state.reading = Reading::Continue(decoder);
             wants = wants.add(Wants::EXPECT);
         } else {
             let h1_max_header_size = self.state.h1_max_header_size;
-            self.state.reading = Reading::Body(Decoder::new(
-                msg.decode,
-                self.state.h1_max_headers,
-                h1_max_header_size,
-            ));
+            self.state.reading = Reading::Body(
+                Decoder::new(msg.decode, self.state.h1_max_headers, h1_max_header_size)
+                    .with_raw_trailers(raw_trailers)
+                    .with_raw_chunks(raw_chunks),
+            );
         }
 
         self.state.allow_trailer_fields = headers::te_is_trailers(&msg.head.headers);
@@ -409,7 +498,7 @@ where
             }
             Reading::Continue(decoder) => {
                 // Write the 100 Continue if not already responded...
-                if let Writing::Init = self.state.writing {
+                if matches!(self.state.writing, Writing::Init) && self.state.auto_continue {
                     trace!("automatically sending 100 Continue");
                     let response = b"HTTP/1.1 100 Continue\r\n\r\n";
                     if self.io.can_headers_buf() {
@@ -417,6 +506,7 @@ where
                     } else {
                         self.io.buffer(EncodedBuf::from_static(response));
                     }
+                    self.state.held_body = None;
                 }
 
                 // And now recurse once in the Reading::Body state...
@@ -497,13 +587,41 @@ where
         debug_assert!(!self.can_read_head() && !self.can_read_body() && !self.is_read_closed());
         debug_assert!(self.is_mid_message());
 
-        if self.state.allow_half_close || !self.io.read_buf().is_empty() {
+        if !self.io.read_buf().is_empty() {
             return Poll::Pending;
         }
 
-        let num_read = ready!(self.force_io_read(cx)).map_err(crate::Error::new_io)?;
+        let num_read = match ready!(self.io.poll_read_from_io(cx)) {
+            Ok(num_read) => num_read,
+            // A request read in full is still served when its client, which may half-close,
+            // fails the connection otherwise than by a reset: the failure ends the connection
+            // once the response comes, dropped (see `Dispatcher::poll_write`).
+            #[cfg(feature = "server")]
+            Err(e)
+                if self.state.half_closed.is_some()
+                    && matches!(self.state.writing, Writing::Init)
+                    && e.kind() != io::ErrorKind::ConnectionReset =>
+            {
+                trace!(error = %e, "client connection failed mid-message");
+                self.state.close_read();
+                self.state.error = Some(crate::Error::new_io(e));
+                return Poll::Pending;
+            }
+            Err(e) => {
+                trace!(error = %e, "force_io_read; io error");
+                self.state.close();
+                return Poll::Ready(Err(crate::Error::new_io(e)));
+            }
+        };
 
         if num_read == 0 {
+            #[cfg(feature = "server")]
+            if let Some(half_closed) = &self.state.half_closed {
+                trace!("client half-closed mid-message");
+                half_closed.close();
+                self.state.close_read();
+                return Poll::Pending;
+            }
             trace!("found unexpected EOF on busy connection: {:?}", self.state);
             self.state.close_read();
             Poll::Ready(Err(crate::Error::new_incomplete()))
@@ -602,6 +720,34 @@ where
         self.io.has_buffered_write()
     }
 
+    /// Writes an interim (1xx) response head ahead of the final head. Dropped
+    /// when the connection can't write a head right now (a head is already in
+    /// progress, or the write buffer is backed up), when the client speaks
+    /// HTTP/1.0 (RFC 9110 §15.2: no 1xx to a 1.0 client), or for `100 Continue`
+    /// unless `auto_continue` is off (the connection writes its own on
+    /// `Expect: 100-continue`).
+    #[cfg(feature = "server")]
+    pub(crate) fn write_informational(&mut self, head: &MessageHead<http::StatusCode>) {
+        if !self.can_write_head() {
+            debug!("dropping informational response: cannot write a head now");
+            return;
+        }
+        if self.state.version == Version::HTTP_10
+            || (head.subject == http::StatusCode::CONTINUE && self.state.auto_continue)
+        {
+            debug!(
+                "dropping informational response {} for HTTP/1.0 client or 100 Continue",
+                head.subject
+            );
+            return;
+        }
+        if head.subject == http::StatusCode::CONTINUE {
+            self.state.held_body = None;
+        }
+        let buf = self.io.headers_buf();
+        super::role::encode_informational(head, buf, self.state.title_case_headers);
+    }
+
     pub(crate) fn write_head(&mut self, head: MessageHead<T::Outgoing>, body: Option<BodyLength>) {
         if let Some(encoder) = self.encode_head(head, body) {
             self.state.writing = if !encoder.is_eof() {
@@ -633,6 +779,21 @@ where
                 self.state.disable_keep_alive();
             }
         }
+        // An HTTP/1.0 request without `Connection: keep-alive` asks the server to close
+        // after its response, whatever version that response says.
+        let http10_close = !T::should_read_first()
+            && head.version == Version::HTTP_10
+            && !head
+                .headers
+                .get_all(CONNECTION)
+                .iter()
+                .any(headers::connection_keep_alive);
+        #[cfg(feature = "client")]
+        let expects_continue = head.version != Version::HTTP_10
+            && head
+                .headers
+                .get(http::header::EXPECT)
+                .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"100-continue"));
 
         if self.state.upgrade.is_some()
             && T::should_cancel_upgrade(&head, self.state.method.as_ref())
@@ -641,7 +802,17 @@ where
         }
 
         self.enforce_version(&mut head);
+        if http10_close {
+            self.state.disable_keep_alive();
+        }
 
+        let spacing = head.extensions.get::<crate::ext::TrailerSpacing>().cloned();
+        let raw_trailers = head
+            .extensions
+            .get::<crate::ext::RawTrailers>()
+            .cloned()
+            .map(|raw| (raw, spacing));
+        let raw_chunks = head.extensions.get::<crate::ext::RawChunks>().cloned();
         let buf = self.io.headers_buf();
         match super::role::encode_headers::<T>(
             Encode {
@@ -653,6 +824,8 @@ where
                 title_case_headers: self.state.title_case_headers,
                 #[cfg(feature = "server")]
                 date_header: self.state.date_header,
+                #[cfg(feature = "server")]
+                http10_peer: self.state.version == Version::HTTP_10,
             },
             buf,
         ) {
@@ -665,9 +838,24 @@ where
                 {
                     self.state.on_informational =
                         head.extensions.remove::<crate::ext::OnInformational>();
+                    self.state.record_response_chunks = head
+                        .extensions
+                        .remove::<crate::ext::RecordResponseChunks>()
+                        .is_some();
+                    self.state.relay_half_close =
+                        head.extensions.remove::<crate::ext::ReadClosed>();
+                    self.state.expect_continue = head
+                        .extensions
+                        .remove::<crate::ext::ExpectContinue>()
+                        .filter(|_| expects_continue && !encoder.is_eof())
+                        .map(|expect| expect.wait.map(|(timer, timeout)| timer.sleep(timeout)));
                 }
 
-                Some(encoder)
+                Some(
+                    encoder
+                        .with_raw_trailers(raw_trailers)
+                        .with_raw_chunks(raw_chunks),
+                )
             }
             Err(err) => {
                 self.state.error = Some(err);
@@ -709,6 +897,23 @@ where
     // to work with our older peer.
     fn enforce_version(&mut self, head: &mut MessageHead<T::Outgoing>) {
         match self.state.version {
+            Version::HTTP_10 | Version::HTTP_11
+                if self.state.preserve_response_version
+                    && (self.state.version == Version::HTTP_10
+                        || head.version == Version::HTTP_10) =>
+            {
+                // The response keeps its version; an HTTP/1.0 client's connection, or one
+                // an HTTP/1.0 response goes over, persists only when the response asks for
+                // it, as HTTP/1.0 has it.
+                if !head
+                    .headers
+                    .get_all(CONNECTION)
+                    .iter()
+                    .any(headers::connection_keep_alive)
+                {
+                    self.state.disable_keep_alive();
+                }
+            }
             Version::HTTP_10 => {
                 // Fixes response or connection when keep-alive header is not present
                 self.fix_keep_alive(head);
@@ -716,18 +921,20 @@ where
                 // to do only speak HTTP/1.0 as well.
                 head.version = Version::HTTP_10;
             }
-            // A 101 hands off the connection to another protocol, so disabled
-            // HTTP keep-alive must not add a close option to the upgrade response
             Version::HTTP_11 if !T::is_switching_protocols(head) => {
+                // A message already saying `close`, or switching protocols, keeps its
+                // `Connection` as written.
                 if let KA::Disabled = self.state.keep_alive.status() {
-                    match head.headers.entry(CONNECTION) {
-                        Entry::Occupied(mut entry) => {
-                            if !entry.iter().any(headers::connection_close) {
-                                entry.append(HeaderValue::from_static("close"));
+                    if self.state.announce_close && !headers::upgrading(&head.headers) {
+                        match head.headers.entry(CONNECTION) {
+                            Entry::Occupied(mut entry) => {
+                                if !entry.iter().any(headers::connection_close) {
+                                    entry.append(HeaderValue::from_static("close"));
+                                }
                             }
-                        }
-                        Entry::Vacant(entry) => {
-                            entry.insert(HeaderValue::from_static("close"));
+                            Entry::Vacant(entry) => {
+                                entry.insert(HeaderValue::from_static("close"));
+                            }
                         }
                     }
                 }
@@ -764,18 +971,42 @@ where
         self.state.writing = state;
     }
 
-    pub(crate) fn write_trailers(&mut self, trailers: HeaderMap) {
-        if T::is_server() && !self.state.allow_trailer_fields {
+    /// Waits until a request body held back for `100 Continue` may be sent: the 100 came,
+    /// or the wait timed out.
+    #[cfg(feature = "client")]
+    pub(crate) fn poll_expect_continue(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        if let Some(Some(wait)) = &mut self.state.expect_continue {
+            ready!(wait.as_mut().poll(cx));
+            debug!("no 100 Continue before the timeout; sending the request body");
+            self.state.expect_continue = None;
+        }
+        Poll::Ready(())
+    }
+
+    /// The request body is going out, so a final response no longer cuts it off.
+    #[cfg(feature = "client")]
+    pub(crate) fn sending_body(&mut self) {
+        self.state.expect_continue = None;
+    }
+
+    pub(crate) fn write_trailers(&mut self, trailers: HeaderMap) -> crate::Result<()> {
+        if T::is_server() && !self.state.allow_trailer_fields && !self.state.permissive_trailers {
             debug!("trailers not allowed to be sent");
-            return;
+            return Ok(());
         }
         debug_assert!(self.can_write_body() && self.can_buffer_body());
 
         match &mut self.state.writing {
             Writing::Body(encoder) => {
-                if let Some(enc_buf) =
-                    encoder.encode_trailers(trailers, self.state.title_case_headers)
-                {
+                if let Err(not_eof) = encoder.check_raw_chunks_complete() {
+                    self.state.writing = Writing::Closed;
+                    return Err(crate::Error::new_body_write_aborted().with(not_eof));
+                }
+                if let Some(enc_buf) = encoder.encode_trailers(
+                    trailers,
+                    self.state.title_case_headers,
+                    self.state.permissive_trailers,
+                ) {
                     self.io.buffer(enc_buf);
 
                     self.state.writing = if encoder.is_last() || encoder.is_close_delimited() {
@@ -787,12 +1018,18 @@ where
             }
             _ => unreachable!("write_trailers invalid state: {:?}", self.state.writing),
         }
+        Ok(())
     }
 
     pub(crate) fn write_body_and_end(&mut self, chunk: B) -> crate::Result<()> {
         debug_assert!(self.can_write_body() && self.can_buffer_body());
         // empty chunks should be discarded at Dispatcher level
         debug_assert!(chunk.remaining() != 0);
+
+        if matches!(&self.state.writing, Writing::Body(encoder) if encoder.has_raw_chunks()) {
+            self.write_body(chunk);
+            return self.end_body();
+        }
 
         let state = match &mut self.state.writing {
             Writing::Body(encoder) => match encoder.encode_and_end(chunk, self.io.write_buf()) {
@@ -865,16 +1102,24 @@ where
     }
 
     pub(crate) fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        ready!(Pin::new(&mut self.io).poll_flush(cx))?;
+        if self.state.is_read_closed() || !matches!(self.state.writing, Writing::KeepAlive) {
+            ready!(self.io.poll_flush_force(cx))?;
+        } else {
+            ready!(Pin::new(&mut self.io).poll_flush(cx))?;
+        }
         self.try_keep_alive(cx);
         trace!("flushed({}): {:?}", T::LOG, self.state);
         Poll::Ready(Ok(()))
     }
 
     pub(crate) fn poll_shutdown(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.state.write_shut_down {
+            return Poll::Ready(Ok(()));
+        }
         match ready!(self.io.poll_shutdown(cx)) {
             Ok(()) => {
                 trace!("shut down IO complete");
+                self.state.write_shut_down = true;
                 Poll::Ready(Ok(()))
             }
             Err(e) => {
@@ -884,8 +1129,39 @@ where
         }
     }
 
+    /// Ends the sending side once the request is written, when the client the request
+    /// relays ended its own.
+    #[cfg(feature = "client")]
+    pub(crate) fn poll_relay_half_close(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let Some(half_closed) = &self.state.relay_half_close else {
+            return Poll::Ready(Ok(()));
+        };
+        if !matches!(self.state.writing, Writing::KeepAlive | Writing::Closed) {
+            return Poll::Ready(Ok(()));
+        }
+        ready!(half_closed.poll_closed(cx));
+        ready!(self.poll_shutdown(cx))?;
+        trace!("relayed the client's half-close");
+        self.state.relay_half_close = None;
+        self.state.close_write();
+        Poll::Ready(Ok(()))
+    }
+
     /// If the read side can be cheaply drained, do so. Otherwise, close.
     pub(super) fn poll_drain_or_close_read(&mut self, cx: &mut Context<'_>) {
+        // A client not told to send its body (no 100 Continue went out) and that sent none
+        // of it may still send it, or send its next request instead: which its next bytes
+        // are can't be told, so the connection ends after the response.
+        let held = match &self.state.reading {
+            Reading::Continue(decoder) | Reading::Body(decoder) => {
+                self.state.held_body.as_ref() == Some(decoder)
+            }
+            _ => false,
+        };
+        if held {
+            trace!("body held back for 100 Continue; closing after the response");
+            self.state.disable_keep_alive();
+        }
         if let Reading::Continue(decoder) = &mut self.state.reading {
             // skip sending the 100-continue
             // just move forward to a read, in case a tiny body was included
@@ -949,7 +1225,16 @@ impl<I, B: Buf, T> fmt::Debug for Conn<I, B, T> {
 impl<I: Unpin, B, T> Unpin for Conn<I, B, T> {}
 
 struct State {
-    allow_half_close: bool,
+    /// Say `Connection: close` on a message written after keep-alive was disabled.
+    announce_close: bool,
+    /// With half-closes allowed, marked when the client half-closes mid-message.
+    #[cfg(feature = "server")]
+    half_closed: Option<crate::ext::ReadClosed>,
+    /// The half-close of the client the request being written relays.
+    #[cfg(feature = "client")]
+    relay_half_close: Option<crate::ext::ReadClosed>,
+    /// The sending side is shut down.
+    write_shut_down: bool,
     /// Re-usable `HeaderMap` to reduce allocating new ones.
     cached_headers: Option<HeaderMap>,
     /// If an error occurs when there wasn't a direct way to return it
@@ -972,11 +1257,12 @@ struct State {
     #[cfg(feature = "server")]
     h1_header_read_timeout_running: bool,
     #[cfg(feature = "server")]
+    h1_header_read_timeout_on_first_byte: bool,
+    #[cfg(feature = "server")]
     date_header: bool,
     #[cfg(feature = "server")]
     timer: Time,
     preserve_header_case: bool,
-    #[cfg(feature = "ffi")]
     preserve_header_order: bool,
     title_case_headers: bool,
     h09_responses: bool,
@@ -985,6 +1271,23 @@ struct State {
     /// received.
     #[cfg(feature = "client")]
     on_informational: Option<crate::ext::OnInformational>,
+    /// Set until the request body starts, which waits for `100 Continue` until this sleep
+    /// ends.
+    #[cfg(feature = "client")]
+    #[allow(clippy::option_option)]
+    expect_continue: Option<Option<Pin<Box<dyn Sleep>>>>,
+    /// Record the chunk-size lines of the current request's chunked response.
+    record_response_chunks: bool,
+    /// Write `100 Continue` when a request body sent with `Expect: 100-continue` is
+    /// first read.
+    auto_continue: bool,
+    /// The body of a request with `Expect: 100-continue` as it stood before any of it was
+    /// read, until a `100 Continue` went out.
+    held_body: Option<Decoder>,
+    /// Record the chunk-size lines of chunked requests.
+    preserve_chunks: bool,
+    /// Keep a response's version when the client speaks HTTP/1.0.
+    preserve_response_version: bool,
     /// Set to true when the Dispatcher should poll read operations
     /// again. See the `maybe_notify` method for more.
     notify_read: bool,
@@ -998,6 +1301,9 @@ struct State {
     version: Version,
     /// Flag to track if trailer fields are allowed to be sent.
     allow_trailer_fields: bool,
+    /// Write chunked trailers as given: without the client's `TE: trailers` and
+    /// without a `Trailer` declaration listing them.
+    permissive_trailers: bool,
 }
 
 #[derive(Debug)]
@@ -1029,7 +1335,8 @@ impl fmt::Debug for State {
             builder.field("error", error);
         }
 
-        if self.allow_half_close {
+        #[cfg(feature = "server")]
+        if self.half_closed.is_some() {
             builder.field("allow_half_close", &true);
         }
 
@@ -1109,6 +1416,15 @@ impl State {
         !matches!(self.keep_alive.status(), KA::Disabled)
     }
 
+    /// Whether the message being read records its chunk-size lines.
+    fn records_chunks<T: Http1Transaction>(&self) -> bool {
+        if T::is_server() {
+            self.preserve_chunks
+        } else {
+            self.record_response_chunks
+        }
+    }
+
     fn try_keep_alive<T: Http1Transaction>(&mut self) {
         match (&self.reading, &self.writing) {
             (&Reading::KeepAlive, &Writing::KeepAlive) => {
@@ -1146,6 +1462,11 @@ impl State {
 
         self.method = None;
         self.keep_alive.idle();
+        self.held_body = None;
+        #[cfg(feature = "client")]
+        {
+            self.relay_half_close = None;
+        }
 
         if !self.is_idle() {
             self.close();

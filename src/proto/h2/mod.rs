@@ -1,10 +1,11 @@
+use std::collections::HashMap;
 use std::error::Error as StdError;
 use std::future::Future;
 use std::io::{Cursor, IoSlice};
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-use bytes::Buf;
+use bytes::{Buf, Bytes};
 use futures_core::ready;
 use h2::SendStream;
 use http::header::{HeaderName, CONNECTION, TRANSFER_ENCODING, UPGRADE};
@@ -12,6 +13,7 @@ use http::HeaderMap;
 use pin_project_lite::pin_project;
 
 use crate::body::Body;
+use crate::ext::RawTrailers;
 
 pub(crate) mod ping;
 pub(crate) mod upgrade;
@@ -55,19 +57,24 @@ fn strip_connection_headers(headers: &mut HeaderMap, kind: MessageKind) {
         }
     }
 
-    #[cfg(not(feature = "client"))]
-    let _ = kind;
-    #[cfg(feature = "client")]
-    if matches!(kind, MessageKind::Request) {
-        if headers
-            .get(http::header::TE)
-            .map_or(false, |te_header| te_header != "trailers")
-        {
-            warn!("TE headers not set to \"trailers\" are illegal in HTTP/2 requests");
-            headers.remove(http::header::TE);
+    match kind {
+        #[cfg(feature = "client")]
+        MessageKind::Request => {
+            if headers
+                .get_all(http::header::TE)
+                .iter()
+                .any(|te_header| te_header != "trailers")
+            {
+                warn!("TE headers not set to \"trailers\" are illegal in HTTP/2 requests");
+                headers.remove(http::header::TE);
+            }
         }
-    } else if headers.remove(http::header::TE).is_some() {
-        warn!("TE headers illegal in HTTP/2 responses");
+        #[cfg(feature = "server")]
+        MessageKind::Response => {
+            if headers.remove(http::header::TE).is_some() {
+                warn!("TE headers illegal in HTTP/2 responses");
+            }
+        }
     }
 
     if let http::header::Entry::Occupied(entry) = headers.entry(CONNECTION) {
@@ -108,6 +115,11 @@ pin_project! {
         // it survives across `Poll::Pending` returns from `poll_capacity`; if
         // we left the chunk in a local, it would be dropped on every repoll.
         buffered_data: Option<Peeked<S::Data>>,
+        // The trailer field order to send the body's trailers in, once recorded.
+        raw_trailers: Option<RawTrailers>,
+        // Whether the stream's end waits (see `hold_end`), and how it ends once it doesn't.
+        hold_end: bool,
+        held_end: Option<End>,
         #[pin]
         stream: S,
     }
@@ -118,17 +130,38 @@ struct Peeked<D> {
     is_eos: bool,
 }
 
+/// How a body's stream ends, after its last DATA frame: with trailers, or an empty
+/// `END_STREAM` DATA frame.
+enum End {
+    Trailers(HeaderMap),
+    Eos,
+}
+
 impl<S> PipeToSendStream<S>
 where
     S: Body,
 {
-    fn new(stream: S, tx: SendStream<SendBuf<S::Data>>) -> PipeToSendStream<S> {
+    fn new(
+        stream: S,
+        tx: SendStream<SendBuf<S::Data>>,
+        raw_trailers: Option<RawTrailers>,
+    ) -> PipeToSendStream<S> {
         PipeToSendStream {
             body_tx: tx,
             data_done: false,
             buffered_data: None,
+            raw_trailers,
+            hold_end: false,
+            held_end: None,
             stream,
         }
+    }
+
+    /// Holds the stream's end (its last DATA frame, trailers, or `END_STREAM`) back while
+    /// `hold`.
+    #[cfg(feature = "server")]
+    fn hold_end(self: Pin<&mut Self>, hold: bool) {
+        *self.project().hold_end = hold;
     }
 
     #[cfg(feature = "client")]
@@ -163,6 +196,9 @@ where
             // send capacity, drive that to completion before touching the
             // body again.
             if me.buffered_data.is_some() {
+                if *me.hold_end && matches!(me.buffered_data, Some(peeked) if peeked.is_eos) {
+                    return Poll::Pending;
+                }
                 while me.body_tx.capacity() == 0 {
                     match ready!(me.body_tx.poll_capacity(cx)) {
                         Some(Ok(0)) => {}
@@ -191,12 +227,30 @@ where
                 continue;
             }
 
+            if let Some(end) = me.held_end.take() {
+                if *me.hold_end {
+                    *me.held_end = Some(end);
+                    return Poll::Pending;
+                }
+                return Poll::Ready(match end {
+                    End::Trailers(trailers) => me
+                        .body_tx
+                        .send_trailers_with_order(trailers, trailer_order(me.raw_trailers.as_ref()))
+                        .map_err(crate::Error::new_body_write),
+                    End::Eos => me.body_tx.send_eos_frame(),
+                });
+            }
+
             // Poll for the next body frame *before* reserving any connection
             // flow-control capacity. Reserving capacity speculatively (even a
             // single byte) pins that capacity on the connection-level window,
             // which can deadlock a second stream when talking to peers that
             // only emit WINDOW_UPDATE once their receive window is fully
             // exhausted. See #4003.
+            //
+            // No more body frames while 1,024 sent wait on the stream: those needing no
+            // capacity, as empty ones, are otherwise queued without bound.
+            ready!(me.body_tx.poll_queue_room(cx));
             match ready!(me.stream.as_mut().poll_frame(cx)) {
                 Some(Ok(frame)) => {
                     if frame.is_data() {
@@ -206,6 +260,10 @@ where
                         trace!("send body chunk: {} bytes, eos={}", len, is_eos);
 
                         if len == 0 {
+                            if is_eos && *me.hold_end {
+                                *me.held_end = Some(End::Eos);
+                                continue;
+                            }
                             // Zero-length data frames need no capacity; send
                             // them straight through so trailing empty frames
                             // (e.g. an explicit end-of-stream marker) are
@@ -243,10 +301,9 @@ where
                     } else if frame.is_trailers() {
                         // no more DATA, so give any capacity back
                         me.body_tx.reserve_capacity(0);
-                        me.body_tx
-                            .send_trailers(frame.into_trailers().unwrap_or_else(|_| unreachable!()))
-                            .map_err(crate::Error::new_body_write)?;
-                        return Poll::Ready(Ok(()));
+                        *me.held_end = Some(End::Trailers(
+                            frame.into_trailers().unwrap_or_else(|_| unreachable!()),
+                        ));
                     } else {
                         trace!("discarding unknown frame");
                         // loop again
@@ -257,7 +314,7 @@ where
                     // no more frames means we're done here
                     // but at this point, we haven't sent an EOS DATA, or
                     // any trailers, so send an empty EOS DATA.
-                    return Poll::Ready(me.body_tx.send_eos_frame());
+                    *me.held_end = Some(End::Eos);
                 }
             }
         }
@@ -287,6 +344,39 @@ impl<B: Buf> SendStreamExt for SendStream<SendBuf<B>> {
         self.send_data(SendBuf::None, true)
             .map_err(crate::Error::new_body_write)
     }
+}
+
+/// Records `trailers` into `raw` in the field order h2 decoded them in, each listed name
+/// taking the next value of that name.
+pub(crate) fn record_trailers(
+    raw: &RawTrailers,
+    trailers: &HeaderMap,
+    order: h2::ext::HeaderOrder,
+) {
+    let mut values = HashMap::new();
+    let fields = order
+        .0
+        .into_iter()
+        .filter_map(|name| {
+            let value = values
+                .entry(name.clone())
+                .or_insert_with_key(|name| trailers.get_all(name).iter())
+                .next()?
+                .clone();
+            Some((Bytes::copy_from_slice(name.as_str().as_bytes()), value))
+        })
+        .collect();
+    raw.0.get_or_init(|| fields);
+}
+
+/// The field order `raw` recorded, once it has, to send trailers in.
+fn trailer_order(raw: Option<&RawTrailers>) -> h2::ext::HeaderOrder {
+    let fields = raw.and_then(|raw| raw.0.get()).into_iter().flatten();
+    h2::ext::HeaderOrder(
+        fields
+            .filter_map(|(name, _)| HeaderName::from_bytes(name).ok())
+            .collect(),
+    )
 }
 
 #[repr(usize)]

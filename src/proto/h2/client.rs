@@ -14,7 +14,7 @@ use futures_channel::{mpsc, oneshot};
 use futures_core::{ready, FusedFuture, FusedStream, Stream};
 use h2::client::{Builder, Connection, SendRequest};
 use h2::SendStream;
-use http::{Method, StatusCode};
+use http::Method;
 use pin_project_lite::pin_project;
 
 use super::ping::{Ponger, Recorder};
@@ -535,7 +535,7 @@ where
 
         let send_stream = if !f.is_connect {
             if !f.eos {
-                let mut pipe = PipeToSendStream::new(f.body, f.body_tx);
+                let mut pipe = PipeToSendStream::new(f.body, f.body_tx, None);
 
                 // eagerly see if the body pipe is ready and
                 // can thus skip allocating in the executor
@@ -634,8 +634,8 @@ where
                 } else {
                     headers::content_length_parse_all(res.headers())
                 };
-                if let (Some(mut send_stream), StatusCode::OK) = (send_stream, res.status()) {
-                    if content_length.map_or(false, |len| len != 0) {
+                if let (Some(mut send_stream), true) = (send_stream, res.status().is_success()) {
+                    if content_length.is_some_and(|len| len != 0) {
                         warn!("h2 connect response with non-zero body not supported");
 
                         send_stream.send_reset(h2::Reason::INTERNAL_ERROR);
@@ -660,7 +660,7 @@ where
                 } else {
                     let res = res.map(|stream| {
                         let ping = ping.for_stream(&stream);
-                        IncomingBody::h2(stream, content_length.into(), ping)
+                        IncomingBody::h2(stream, content_length.into(), ping, None)
                     });
                     Poll::Ready(Ok(res))
                 }
@@ -767,7 +767,7 @@ where
 
                     if is_connect
                         && headers::content_length_parse_all(req.headers())
-                            .map_or(false, |len| len != 0)
+                            .is_some_and(|len| len != 0)
                     {
                         debug!("h2 connect request with non-zero body not supported");
                         cb.send(Err(TrySendError {

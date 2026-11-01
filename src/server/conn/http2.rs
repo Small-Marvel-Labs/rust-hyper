@@ -304,6 +304,94 @@ impl<E> Builder<E> {
         self
     }
 
+    /// Set whether services may relay interim (1xx) responses.
+    ///
+    /// When enabled, every request carries an
+    /// [`InformationalSender`](crate::ext::InformationalSender) extension; each
+    /// head sent through it goes to the client as an interim HEADERS frame, ahead
+    /// of the service's final response.
+    ///
+    /// Default is false.
+    pub fn informational_responses(&mut self, enabled: bool) -> &mut Self {
+        self.h2_builder.informational = enabled;
+        self
+    }
+
+    /// Records the frames each client sends that shape its HTTP/2 fingerprint.
+    ///
+    /// Each connection logs the client's frames but `DATA`, in the order received, up to
+    /// `limit` of them: `SETTINGS` with every identifier and value as sent,
+    /// `WINDOW_UPDATE`, `PRIORITY`, `HEADERS` with their priority fields and pseudo-header
+    /// order, and the rest. Every request carries an
+    /// [`http2::HeadersFrame`](crate::ext::http2::HeadersFrame) extension with its own
+    /// `HEADERS` frame's stream, priority fields and pseudo-header order, and the
+    /// connection's [`FrameLog`](crate::ext::http2::FrameLog).
+    ///
+    /// Not recorded by default.
+    pub fn record_frames(&mut self, limit: usize) -> &mut Self {
+        self.h2_builder.record_frames = Some(limit);
+        self
+    }
+
+    /// Sends the HTTP/2 connection preface `preface` supplies (see
+    /// [`deferred_preface`](crate::ext::http2::deferred_preface)) instead of this
+    /// builder's SETTINGS at the handshake: the connection reads the client's preface and
+    /// requests meanwhile but sends nothing until the preface arrives, which it then
+    /// writes ahead of everything else. The connection window then grows only by the
+    /// preface's `WINDOW_UPDATE`. Lets a server reproduce another server's preface, once
+    /// known.
+    pub fn deferred_preface(&mut self, preface: crate::ext::http2::DeferredPreface) -> &mut Self {
+        self.h2_builder.deferred_preface = Some(preface);
+        self
+    }
+
+    /// Serves an extended CONNECT (one with a `:protocol`) as an ordinary request: the
+    /// service reads the client's DATA from the request body, and the response body,
+    /// whatever its status, becomes the DATA sent back, its error resetting the stream. Lets
+    /// an intermediary relay the tunnel stream by stream rather than as an upgrade.
+    ///
+    /// By default an extended CONNECT is an upgrade, as any CONNECT is.
+    pub fn extended_connect_as_request(&mut self) -> &mut Self {
+        self.h2_builder.extended_connect_as_request = true;
+        self
+    }
+
+    /// Leaves closing the connection to the client once it sent a `GOAWAY`: the connection
+    /// stays open, sending no `GOAWAY` of its own, after the client's streams are done,
+    /// until the client closes it. Lets an intermediary relaying the client's `GOAWAY` leave
+    /// its answer to the server it relays to.
+    ///
+    /// By default the connection answers with its own `GOAWAY` and closes.
+    pub fn leave_close_to_client(&mut self) -> &mut Self {
+        self.h2_builder.leave_close_to_client = true;
+        self
+    }
+
+    /// Serves on a request whose client resets its stream before the response is ready,
+    /// rather than dropping the service's future, the response going nowhere. Lets an
+    /// intermediary relay the request and its reset as the client sent them. At most as
+    /// many such requests run at once as
+    /// [`max_concurrent_streams`](Self::max_concurrent_streams) allows (any number without
+    /// it); those past it are dropped. Each request carries a
+    /// [`StreamReset`](crate::ext::StreamReset) telling the service of its reset. So too the
+    /// requests whose client's connection ends, but for a reset, before their responses are
+    /// ready, those received just before it ended included.
+    ///
+    /// By default the service's future is dropped.
+    pub fn serve_reset_requests(&mut self) -> &mut Self {
+        self.h2_builder.serve_reset_requests = true;
+        self
+    }
+
+    /// Ends the connection as `end` relays another connection's end: it sends the `GOAWAY`s
+    /// `end` relays, then closes once it has no streams when `end` says so, with no `GOAWAY`
+    /// of its own (see [`RelayedEnd`](crate::ext::http2::RelayedEnd)). Lets an intermediary
+    /// end a client's connection as the server it relays to ended its own.
+    pub fn relayed_end(&mut self, end: crate::ext::http2::RelayedEnd) -> &mut Self {
+        self.h2_builder.relayed_end = Some(end);
+        self
+    }
+
     /// Bind a connection together with a [`Service`](crate::service::Service).
     ///
     /// This returns a Future that must be polled in order for HTTP to be

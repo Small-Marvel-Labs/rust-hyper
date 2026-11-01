@@ -26,6 +26,8 @@ pub(crate) struct Dispatcher<D, Bs: Body, I, T> {
     body_rx: Pin<Box<Option<Bs>>>,
     is_closing: bool,
     pending_result: Option<crate::Result<Dispatched>>,
+    // The user body's error, returned once what was written before it is flushed.
+    body_error: Option<crate::Error>,
 }
 
 pub(crate) trait Dispatch {
@@ -44,6 +46,21 @@ pub(crate) trait Dispatch {
     fn poll_close(&mut self, _cx: &mut Context<'_>) -> Poll<()> {
         Poll::Ready(())
     }
+    /// Interim (1xx) heads the service asked to send ahead of its final
+    /// response (server only).
+    #[cfg(feature = "server")]
+    fn poll_informational(
+        &mut self,
+        _cx: &mut Context<'_>,
+    ) -> Poll<Option<MessageHead<http::StatusCode>>> {
+        Poll::Ready(None)
+    }
+    /// The final head is being written: refuses later interim sends and returns the
+    /// heads still queued, which go out first.
+    #[cfg(feature = "server")]
+    fn finish_informational(&mut self) -> Vec<MessageHead<http::StatusCode>> {
+        Vec::new()
+    }
 }
 
 cfg_server! {
@@ -52,6 +69,8 @@ cfg_server! {
     pub(crate) struct Server<S: HttpService<B>, B> {
         in_flight: Pin<Box<Option<S::Future>>>,
         pub(crate) service: S,
+        relay_informational: bool,
+        informational: Option<crate::ext::InformationalReceiver>,
     }
 }
 
@@ -89,6 +108,7 @@ where
             body_rx: Box::pin(None),
             is_closing: false,
             pending_result: None,
+            body_error: None,
         }
     }
 
@@ -192,6 +212,11 @@ where
             let _ = self.poll_read(cx)?;
             let write_ready = self.poll_write(cx)?.is_ready();
             let flush_ready = self.poll_flush(cx)?.is_ready();
+            #[cfg(feature = "client")]
+            let _ = self
+                .conn
+                .poll_relay_half_close(cx)
+                .map_err(crate::Error::new_shutdown)?;
 
             // If we can write more body and the connection is ready, we should
             // write again. If we return `Ready(Ok(())` here, we will yield
@@ -374,14 +399,28 @@ where
 
     fn poll_write(&mut self, cx: &mut Context<'_>) -> Poll<crate::Result<()>> {
         loop {
-            if self.is_closing {
+            if self.body_error.is_some() {
+                ready!(self.poll_flush(cx))?;
+                return Poll::Ready(Err(self.body_error.take().expect("a body error")));
+            } else if self.is_closing {
                 return Poll::Ready(Ok(()));
             } else if self.body_rx.is_none()
                 && self.conn.can_write_head()
                 && self.dispatch.should_poll()
             {
+                #[cfg(feature = "server")]
+                self.write_informational(cx);
                 if let Some(msg) = ready!(Pin::new(&mut self.dispatch).poll_msg(cx)) {
+                    // Its connection failed while the request was served (see
+                    // `Conn::mid_message_detect_eof`): the response goes nowhere.
+                    self.conn.take_error()?;
                     let (head, body) = msg.map_err(crate::Error::new_user_service)?;
+                    // Interim heads sent in the same poll that produced the final
+                    // response must still go out first.
+                    #[cfg(feature = "server")]
+                    for head in self.dispatch.finish_informational() {
+                        self.conn.write_informational(&head);
+                    }
 
                     let body_type = if body.is_end_stream() {
                         self.body_rx.set(None);
@@ -417,12 +456,21 @@ where
                         continue;
                     }
 
+                    #[cfg(feature = "client")]
+                    ready!(self.conn.poll_expect_continue(cx));
+
                     let item = ready!(body.as_mut().poll_frame(cx));
+                    #[cfg(feature = "client")]
+                    self.conn.sending_body();
                     if let Some(item) = item {
-                        let frame = item.map_err(|e| {
-                            *clear_body = true;
-                            crate::Error::new_user_body(e)
-                        })?;
+                        let frame = match item {
+                            Ok(frame) => frame,
+                            Err(e) => {
+                                *clear_body = true;
+                                self.body_error = Some(crate::Error::new_user_body(e));
+                                continue;
+                            }
+                        };
 
                         if frame.is_data() {
                             let chunk = frame.into_data().unwrap_or_else(|_| unreachable!());
@@ -446,7 +494,7 @@ where
                             *clear_body = true;
                             self.conn.write_trailers(
                                 frame.into_trailers().unwrap_or_else(|_| unreachable!()),
-                            );
+                            )?;
                         } else {
                             trace!("discarding unknown frame");
                         }
@@ -462,6 +510,18 @@ where
                         return Poll::Pending;
                     }
                 }
+            }
+        }
+    }
+
+    /// Writes the interim (1xx) heads the service has queued so far, while the write
+    /// buffer has room; the rest stay queued, holding back the service's sender.
+    #[cfg(feature = "server")]
+    fn write_informational(&mut self, cx: &mut Context<'_>) {
+        while self.conn.can_buffer_body() {
+            match self.dispatch.poll_informational(cx) {
+                Poll::Ready(Some(head)) => self.conn.write_informational(&head),
+                _ => break,
             }
         }
     }
@@ -591,7 +651,15 @@ cfg_server! {
             Server {
                 in_flight: Box::pin(None),
                 service,
+                relay_informational: false,
+                informational: None,
             }
+        }
+
+        /// Hands each request an `InformationalSender` so the service can
+        /// relay interim (1xx) heads.
+        pub(crate) fn relay_informational(&mut self) {
+            self.relay_informational = true;
         }
 
         pub(crate) fn into_service(self) -> S {
@@ -601,6 +669,16 @@ cfg_server! {
 
     // Service is never pinned
     impl<S: HttpService<B>, B> Unpin for Server<S, B> {}
+
+    fn informational_head(res: http::Response<()>) -> MessageHead<http::StatusCode> {
+        let (parts, ()) = res.into_parts();
+        MessageHead {
+            version: parts.version,
+            subject: parts.status,
+            headers: parts.headers,
+            extensions: parts.extensions,
+        }
+    }
 
     impl<S, Bs> Dispatch for Server<S, IncomingBody>
     where
@@ -645,9 +723,31 @@ cfg_server! {
             *req.headers_mut() = msg.headers;
             *req.version_mut() = msg.version;
             *req.extensions_mut() = msg.extensions;
+            if self.relay_informational {
+                let (tx, rx) = crate::ext::informational_channel();
+                req.extensions_mut().insert(tx);
+                self.informational = Some(rx);
+            }
             let fut = self.service.call(req);
             self.in_flight.set(Some(fut));
             Ok(())
+        }
+
+        fn poll_informational(
+            &mut self,
+            cx: &mut Context<'_>,
+        ) -> Poll<Option<MessageHead<http::StatusCode>>> {
+            let rx = match self.informational.as_mut() {
+                Some(rx) => rx,
+                None => return Poll::Ready(None),
+            };
+            rx.poll_recv(cx).map(|res| res.map(informational_head))
+        }
+
+        fn finish_informational(&mut self) -> Vec<MessageHead<http::StatusCode>> {
+            self.informational
+                .take()
+                .map_or_else(Vec::new, |mut rx| rx.close().map(informational_head).collect())
         }
 
         fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), ()>> {

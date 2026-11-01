@@ -53,6 +53,22 @@
 * **http1:** add max_header_size limit for server and client (#4183) ([d1cd14ef](https://github.com/hyperium/hyper/commit/d1cd14eff392be63a2318d690cc9380723ec61a1), closes [#3832](https://github.com/hyperium/hyper/issues/3832))
 
 
+### 2026-09-05 — Simplification/removal: incoming HTTP/1 body sender
+- Removed unused private async `Sender::send_trailers`, its lint allowances, and stale guidance recommending test-only `send_data`; active trailer delivery and errors are unchanged.
+- Validation: macOS/Linux nightly full release builds and 28 existing body/trailer tests each; macOS HTTP/1 client/server checks, rustfmt, and six matching before/after real TCP cases including malformed-trailer negative controls.
+- Remaining: the same 58 pre-existing strict Clippy errors and client-only unused import warning; Windows and live external services were not validated. Next pass: choose a different subsystem.
+
+### 2026-09-05 — Simplification/removal: HTTP/2 BDP duration conversion
+- Removed the private `seconds` conversion helper and three restatement comments; use `Duration::as_secs_f64()` while retaining RTT averaging and flow-control policy.
+- Validation: macOS/Linux nightly release builds, seven HTTP/2 keep-alive integration tests per platform, and HTTP/2 client/server feature checks; macOS rustfmt and isolated before/after comparison of 56 durations plus 33 BDP steps, with a truncation negative control.
+- Remaining: strict macOS Clippy reports 58 pre-existing errors outside this area; Windows and live adaptive-window traffic were not validated. Next pass: choose a different subsystem.
+
+### 2026-09-04 — Refactor pass: HTTP/1 header token matching
+
+- Share the Connection and TE comma-token predicate so case, whitespace, and invalid-value policy cannot diverge; preserve all header iteration and behavior.
+- Validation: nightly release builds on macOS/Linux; 13 before/after release-library TCP scenarios covering trailers, reuse, mixed case, repeated TE lines, invalid bytes, and negative controls. macOS: 115 library tests passed (6 already ignored), 8 targeted server tests passed, rustfmt and HTTP/1 client/server feature checks completed. Linux: 11 targeted header/server tests passed.
+- Remaining: strict nightly Clippy reports 58 errors in untouched files; client-only check warns about the existing HashMap import in src/proto/h1/role.rs. Windows was not validated. Next pass: bug hunt in a different subsystem.
+
 ### v1.11.1 (2026-08-27)
 
 

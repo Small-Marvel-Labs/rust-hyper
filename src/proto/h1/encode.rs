@@ -1,9 +1,9 @@
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::fmt;
 use std::io::IoSlice;
 
 use bytes::buf::{Chain, Take};
-use bytes::{Buf, Bytes};
+use bytes::{Buf, Bytes, BytesMut};
 use http::{
     header::{
         AUTHORIZATION, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE,
@@ -13,7 +13,10 @@ use http::{
 };
 
 use super::io::WriteBuf;
-use super::role::{write_headers, write_headers_title_case};
+use super::role::write_message_headers;
+use crate::ext::{
+    FieldSpacing, HeaderCaseMap, OriginalHeaderOrder, RawChunks, RawTrailers, TrailerSpacing,
+};
 
 type StaticBuf = &'static [u8];
 
@@ -22,6 +25,17 @@ type StaticBuf = &'static [u8];
 pub(crate) struct Encoder {
     kind: Kind,
     is_last: bool,
+    raw_trailers: Option<(RawTrailers, Option<TrailerSpacing>)>,
+    raw_chunks: Option<ChunkPlan>,
+}
+
+/// Where a chunked body being written stands in the [`RawChunks`] it follows, whose
+/// first line is the next to write: each line written is dropped from it.
+#[derive(Debug, Clone, PartialEq)]
+struct ChunkPlan {
+    record: RawChunks,
+    /// The bytes still owed to the chunk being written.
+    remaining: u64,
 }
 
 #[derive(Debug)]
@@ -54,14 +68,25 @@ enum BufKind<B> {
     Limited(Take<B>),
     Chunked(Chain<Chain<ChunkSize, B>, StaticBuf>),
     Static(StaticBuf),
-    Trailers(Chain<Chain<StaticBuf, Bytes>, StaticBuf>),
+    Trailers(Chain<Chain<Bytes, Bytes>, StaticBuf>),
+    Segments(Segments),
 }
+
+/// Byte runs written in order: body data split and framed at recorded chunk sizes.
+#[derive(Debug, Default)]
+struct Segments(VecDeque<Bytes>);
+
+/// Data shorter than this goes out copied in with the framing around it, so a body of
+/// many small chunks is written as a few runs rather than as four per chunk.
+const COPIED_DATA: usize = 1024;
 
 impl Encoder {
     fn new(kind: Kind) -> Encoder {
         Encoder {
             kind,
             is_last: false,
+            raw_trailers: None,
+            raw_chunks: None,
         }
     }
     pub(crate) fn chunked() -> Encoder {
@@ -82,9 +107,61 @@ impl Encoder {
             Kind::Chunked(_) => Encoder {
                 kind: Kind::Chunked(Some(trailers)),
                 is_last: self.is_last,
+                raw_trailers: self.raw_trailers,
+                raw_chunks: self.raw_chunks,
             },
             _ => self,
         }
+    }
+
+    /// Writes the trailers with the spelling, order and spacing `raw` records, once it does.
+    pub(crate) fn with_raw_trailers(
+        mut self,
+        raw: Option<(RawTrailers, Option<TrailerSpacing>)>,
+    ) -> Self {
+        self.raw_trailers = raw;
+        self
+    }
+
+    /// Writes a chunked body at the chunk sizes and with the chunk-size lines `raw` records.
+    pub(crate) fn with_raw_chunks(mut self, raw: Option<RawChunks>) -> Self {
+        self.raw_chunks = raw.map(|record| ChunkPlan {
+            record,
+            remaining: 0,
+        });
+        self
+    }
+
+    /// Whether a chunked body is written at recorded chunk sizes.
+    pub(crate) fn has_raw_chunks(&self) -> bool {
+        self.is_chunked() && self.raw_chunks.is_some()
+    }
+
+    /// Fails when the body ended inside a recorded chunk, whose size line is already out.
+    pub(crate) fn check_raw_chunks_complete(&self) -> Result<(), NotEof> {
+        match &self.raw_chunks {
+            Some(plan) if self.is_chunked() && plan.remaining > 0 => Err(NotEof(plan.remaining)),
+            _ => Ok(()),
+        }
+    }
+
+    /// The last-chunk line, as recorded when a chunked body follows a record.
+    fn last_chunk(&self) -> Bytes {
+        self.raw_chunks
+            .as_ref()
+            .and_then(|plan| {
+                plan.record
+                    .lock()
+                    .first()
+                    .filter(|(size, line)| *size == 0 && is_chunk_line(0, line))
+                    .map(|(_, line)| {
+                        let mut last = Vec::with_capacity(line.len() + 2);
+                        last.extend_from_slice(line);
+                        last.extend_from_slice(b"\r\n");
+                        Bytes::from(last)
+                    })
+            })
+            .unwrap_or_else(|| Bytes::from_static(b"0\r\n"))
     }
 
     pub(crate) fn is_eof(&self) -> bool {
@@ -116,6 +193,13 @@ impl Encoder {
     pub(crate) fn end<B>(&self) -> Result<Option<EncodedBuf<B>>, NotEof> {
         match self.kind {
             Kind::Length(0) => Ok(None),
+            Kind::Chunked(_) if self.raw_chunks.is_some() => {
+                self.check_raw_chunks_complete()?;
+                let end = [self.last_chunk(), Bytes::from_static(b"\r\n")];
+                Ok(Some(EncodedBuf {
+                    kind: BufKind::Segments(Segments(end.into())),
+                }))
+            }
             Kind::Chunked(_) => Ok(Some(EncodedBuf::from_static(b"0\r\n\r\n"))),
             #[cfg(feature = "server")]
             Kind::CloseDelimited => Ok(None),
@@ -131,6 +215,11 @@ impl Encoder {
         debug_assert!(len > 0, "encode() called with empty buf");
 
         let kind = match &mut self.kind {
+            Kind::Chunked(_) if self.raw_chunks.is_some() => {
+                trace!("encoding chunked {}B at recorded chunk sizes", len);
+                let plan = self.raw_chunks.as_mut().expect("raw chunks");
+                BufKind::Segments(plan.encode(msg))
+            }
             Kind::Chunked(_) => {
                 trace!("encoding chunked {}B", len);
                 let buf = ChunkSize::new(len)
@@ -163,15 +252,28 @@ impl Encoder {
         EncodedBuf { kind }
     }
 
+    /// Encodes the chunked-body trailer section. Only fields listed in the
+    /// message's `Trailer` header are written, unless `permissive` is set, in
+    /// which case every valid trailer field is written as given (whether or not
+    /// a `Trailer` header declared it).
     pub(crate) fn encode_trailers<B>(
         &self,
         trailers: HeaderMap,
         title_case_headers: bool,
+        permissive: bool,
     ) -> Option<EncodedBuf<B>> {
         trace!("encoding trailers");
         match &self.kind {
-            Kind::Chunked(Some(allowed_trailer_fields)) => {
-                let allowed_set: HashSet<&HeaderName> = allowed_trailer_fields.iter().collect();
+            Kind::Chunked(allowed_trailer_fields)
+                if permissive || allowed_trailer_fields.is_some() =>
+            {
+                let allowed_set: Option<HashSet<&HeaderName>> = if permissive {
+                    None
+                } else {
+                    allowed_trailer_fields
+                        .as_ref()
+                        .map(|fields| fields.iter().collect())
+                };
 
                 let mut cur_name = None;
                 let mut allowed_trailers = HeaderMap::new();
@@ -182,7 +284,7 @@ impl Encoder {
                     }
                     let name = cur_name.as_ref().expect("current header name");
 
-                    if allowed_set.contains(name) {
+                    if allowed_set.as_ref().map_or(true, |set| set.contains(name)) {
                         if is_valid_trailer_field(name) {
                             allowed_trailers.append(name, value);
                         } else {
@@ -194,18 +296,21 @@ impl Encoder {
                 }
 
                 let mut buf = Vec::new();
-                if title_case_headers {
-                    write_headers_title_case(&allowed_trailers, &mut buf);
-                } else {
-                    write_headers(&allowed_trailers, &mut buf);
-                }
+                write_message_headers(
+                    &allowed_trailers,
+                    &trailer_extensions(self.raw_trailers.as_ref()),
+                    &mut buf,
+                    title_case_headers,
+                );
 
                 if buf.is_empty() {
                     return None;
                 }
 
                 Some(EncodedBuf {
-                    kind: BufKind::Trailers(b"0\r\n".chain(Bytes::from(buf)).chain(b"\r\n")),
+                    kind: BufKind::Trailers(
+                        self.last_chunk().chain(Bytes::from(buf)).chain(b"\r\n"),
+                    ),
                 })
             }
             Kind::Chunked(None) => {
@@ -269,6 +374,157 @@ impl Encoder {
     }
 }
 
+impl ChunkPlan {
+    /// Frames `msg` as the rest of the chunk being written and the recorded chunks after
+    /// it; bytes past the record go out as one chunk.
+    fn encode<B: Buf>(&mut self, mut msg: B) -> Segments {
+        let mut lines = self.record.lock();
+        let mut written = 0;
+        let mut out = Segments::default();
+        let mut run = BytesMut::new();
+        while msg.has_remaining() {
+            if self.remaining == 0 {
+                match lines.get(written) {
+                    Some((size, line)) if *size > 0 => {
+                        if is_chunk_line(*size, line) {
+                            run.extend_from_slice(line);
+                        } else {
+                            run.extend_from_slice(format!("{size:X}").as_bytes());
+                        }
+                        run.extend_from_slice(b"\r\n");
+                        self.remaining = *size;
+                        written += 1;
+                    }
+                    _ => {
+                        let len = msg.remaining();
+                        run.extend_from_slice(format!("{len:X}\r\n").as_bytes());
+                        out.push_data(&mut run, msg.copy_to_bytes(len));
+                        run.extend_from_slice(b"\r\n");
+                        break;
+                    }
+                }
+            }
+            let len = msg
+                .remaining()
+                .min(usize::try_from(self.remaining).unwrap_or(usize::MAX));
+            out.push_data(&mut run, msg.copy_to_bytes(len));
+            self.remaining -= len as u64;
+            if self.remaining == 0 {
+                run.extend_from_slice(b"\r\n");
+            }
+        }
+        if !run.is_empty() {
+            out.0.push_back(run.freeze());
+        }
+        lines.drain(..written);
+        out
+    }
+}
+
+/// Whether `line` spells `size` and carries nothing more than whitespace and chunk
+/// extensions on one line.
+fn is_chunk_line(size: u64, line: &[u8]) -> bool {
+    let digits = line
+        .iter()
+        .position(|byte| !byte.is_ascii_hexdigit())
+        .unwrap_or(line.len());
+    let (hex, rest) = line.split_at(digits);
+    std::str::from_utf8(hex)
+        .ok()
+        .and_then(|hex| u64::from_str_radix(hex, 16).ok())
+        == Some(size)
+        && rest
+            .first()
+            .map_or(true, |&byte| matches!(byte, b';' | b' ' | b'\t'))
+        && !rest
+            .iter()
+            .any(|&byte| byte.is_ascii_control() && byte != b'\t')
+}
+
+impl Segments {
+    /// Adds `data` to `run`, the bytes copied together, when it is short; otherwise ends
+    /// `run` and adds `data` as it is.
+    fn push_data(&mut self, run: &mut BytesMut, data: Bytes) {
+        if data.len() < COPIED_DATA {
+            run.extend_from_slice(&data);
+        } else {
+            if !run.is_empty() {
+                self.0.push_back(run.split().freeze());
+            }
+            self.0.push_back(data);
+        }
+    }
+}
+
+impl Buf for Segments {
+    fn remaining(&self) -> usize {
+        self.0.iter().map(Bytes::len).sum()
+    }
+
+    fn chunk(&self) -> &[u8] {
+        self.0.front().map_or(&[], |b| b.as_ref())
+    }
+
+    fn advance(&mut self, mut cnt: usize) {
+        while cnt > 0 {
+            let front = self
+                .0
+                .front_mut()
+                .expect("advance past the end of segments");
+            if cnt < front.len() {
+                front.advance(cnt);
+                return;
+            }
+            cnt -= front.len();
+            self.0.pop_front();
+        }
+    }
+
+    fn chunks_vectored<'data>(&'data self, dst: &mut [IoSlice<'data>]) -> usize {
+        let mut n = 0;
+        for (slot, b) in dst.iter_mut().zip(self.0.iter().filter(|b| !b.is_empty())) {
+            *slot = IoSlice::new(b);
+            n += 1;
+        }
+        n
+    }
+}
+
+/// The case and order extensions that write trailers as `raw` recorded them, once it has.
+fn trailer_extensions(raw: Option<&(RawTrailers, Option<TrailerSpacing>)>) -> http::Extensions {
+    let mut extensions = http::Extensions::new();
+    if let Some((raw, spacing)) = raw {
+        let Some(fields) = raw.0.get() else {
+            return extensions;
+        };
+        let spacing = spacing
+            .as_ref()
+            .and_then(|spacing| spacing.0.get())
+            .filter(|spacing| spacing.len() == fields.len());
+        let mut case = HeaderCaseMap::default();
+        let mut order = OriginalHeaderOrder::default();
+        for (at, (spelling, _)) in fields.iter().enumerate() {
+            if let Ok(name) = HeaderName::from_bytes(spelling) {
+                match spacing.map(|spacing| &spacing[at]) {
+                    Some((separator, trailing)) => case.append_spaced(
+                        &name,
+                        spelling.clone(),
+                        FieldSpacing {
+                            separator: separator.clone(),
+                            trailing: trailing.clone(),
+                        },
+                    ),
+                    None => case.append_parsed(&name, spelling.clone()),
+                }
+                order.append(name);
+            }
+        }
+        extensions.insert(case);
+        extensions.insert(order);
+    }
+    extensions
+}
+
 fn is_valid_trailer_field(name: &HeaderName) -> bool {
     !matches!(
         *name,
@@ -307,6 +563,7 @@ where
             BufKind::Chunked(b) => b.remaining(),
             BufKind::Static(b) => b.remaining(),
             BufKind::Trailers(b) => b.remaining(),
+            BufKind::Segments(b) => b.remaining(),
         }
     }
 
@@ -318,6 +575,7 @@ where
             BufKind::Chunked(b) => b.chunk(),
             BufKind::Static(b) => b.chunk(),
             BufKind::Trailers(b) => b.chunk(),
+            BufKind::Segments(b) => b.chunk(),
         }
     }
 
@@ -329,6 +587,7 @@ where
             BufKind::Chunked(b) => b.advance(cnt),
             BufKind::Static(b) => b.advance(cnt),
             BufKind::Trailers(b) => b.advance(cnt),
+            BufKind::Segments(b) => b.advance(cnt),
         }
     }
 
@@ -340,6 +599,7 @@ where
             BufKind::Chunked(b) => b.chunks_vectored(dst),
             BufKind::Static(b) => b.chunks_vectored(dst),
             BufKind::Trailers(b) => b.chunks_vectored(dst),
+            BufKind::Segments(b) => b.chunks_vectored(dst),
         }
     }
 }
@@ -545,7 +805,9 @@ mod tests {
             ),
         ]);
 
-        let buf1 = encoder.encode_trailers::<&[u8]>(headers, false).unwrap();
+        let buf1 = encoder
+            .encode_trailers::<&[u8]>(headers, false, false)
+            .unwrap();
 
         let mut dst = Vec::new();
         dst.put(buf1);
@@ -572,7 +834,9 @@ mod tests {
             ),
         ]);
 
-        let buf1 = encoder.encode_trailers::<&[u8]>(headers, false).unwrap();
+        let buf1 = encoder
+            .encode_trailers::<&[u8]>(headers, false, false)
+            .unwrap();
 
         let mut dst = Vec::new();
         dst.put(buf1);
@@ -598,7 +862,9 @@ mod tests {
             HeaderValue::from_static("second"),
         );
 
-        let buf1 = encoder.encode_trailers::<&[u8]>(headers, false).unwrap();
+        let buf1 = encoder
+            .encode_trailers::<&[u8]>(headers, false, false)
+            .unwrap();
 
         let mut dst = Vec::new();
         dst.put(buf1);
@@ -618,13 +884,15 @@ mod tests {
         )]);
 
         assert!(encoder
-            .encode_trailers::<&[u8]>(headers.clone(), false)
+            .encode_trailers::<&[u8]>(headers.clone(), false, false)
             .is_none());
 
         let trailers = vec![];
         let encoder = encoder.into_chunked_with_trailing_fields(trailers);
 
-        assert!(encoder.encode_trailers::<&[u8]>(headers, false).is_none());
+        assert!(encoder
+            .encode_trailers::<&[u8]>(headers, false, false)
+            .is_none());
     }
 
     #[test]
@@ -661,7 +929,9 @@ mod tests {
         headers.insert(TRANSFER_ENCODING, HeaderValue::from_static("header data"));
         headers.insert(TE, HeaderValue::from_static("header data"));
 
-        assert!(encoder.encode_trailers::<&[u8]>(headers, true).is_none());
+        assert!(encoder
+            .encode_trailers::<&[u8]>(headers, true, false)
+            .is_none());
     }
 
     #[test]
@@ -674,7 +944,9 @@ mod tests {
             HeaderName::from_static("chunky-trailer"),
             HeaderValue::from_static("header data"),
         )]);
-        let buf1 = encoder.encode_trailers::<&[u8]>(headers, true).unwrap();
+        let buf1 = encoder
+            .encode_trailers::<&[u8]>(headers, true, false)
+            .unwrap();
 
         let mut dst = Vec::new();
         dst.put(buf1);
@@ -705,7 +977,9 @@ mod tests {
             HeaderValue::from_static("trailer value"),
         )]);
 
-        let buf = encoder.encode_trailers::<&[u8]>(headers, false).unwrap();
+        let buf = encoder
+            .encode_trailers::<&[u8]>(headers, false, false)
+            .unwrap();
         let mut dst = Vec::new();
         dst.put(buf);
         assert_eq!(dst, b"0\r\nchunky-trailer: trailer value\r\n\r\n");
