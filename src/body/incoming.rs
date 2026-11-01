@@ -26,6 +26,8 @@ use super::DecodedLength;
 #[cfg(all(feature = "http1", any(feature = "client", feature = "server")))]
 use crate::common::watch;
 #[cfg(all(feature = "http2", any(feature = "client", feature = "server")))]
+use crate::ext::RawTrailers;
+#[cfg(all(feature = "http2", any(feature = "client", feature = "server")))]
 use crate::proto::h2::ping;
 
 #[cfg(all(feature = "http1", any(feature = "client", feature = "server")))]
@@ -68,6 +70,7 @@ enum Kind {
         data_done: bool,
         ping: ping::Recorder,
         recv: h2::RecvStream,
+        raw_trailers: Option<RawTrailers>,
     },
     #[cfg(feature = "ffi")]
     Ffi(crate::ffi::UserBody),
@@ -155,6 +158,7 @@ impl Incoming {
         recv: h2::RecvStream,
         mut content_length: DecodedLength,
         ping: ping::Recorder,
+        raw_trailers: Option<RawTrailers>,
     ) -> Self {
         // If the stream is already EOS, then the "unknown length" is clearly
         // actually ZERO.
@@ -167,6 +171,7 @@ impl Incoming {
             ping,
             content_length,
             recv,
+            raw_trailers,
         })
     }
 
@@ -235,6 +240,7 @@ impl Body for Incoming {
                 ping,
                 recv: h2,
                 content_length: len,
+                raw_trailers,
             } => {
                 if !*data_done {
                     match ready!(h2.poll_data(cx)) {
@@ -245,14 +251,7 @@ impl Body for Incoming {
                             return Poll::Ready(Some(Ok(Frame::data(bytes))));
                         }
                         Some(Err(e)) => {
-                            if let Some(h2::Reason::NO_ERROR) = e.reason() {
-                                // As mentioned in RFC 7540 Section 8.1, a RST_STREAM with NO_ERROR
-                                // indicates an early response, and should cause the body reading
-                                // to stop, but not fail it:
-                                return Poll::Ready(None);
-                            } else {
-                                return Poll::Ready(Some(Err(crate::Error::new_body(e))));
-                            }
+                            return Poll::Ready(Some(Err(crate::Error::new_body(e))));
                         }
                         None => {
                             *data_done = true;
@@ -262,21 +261,18 @@ impl Body for Incoming {
                 }
 
                 // after data, check trailers
-                match ready!(h2.poll_trailers(cx)) {
+                match ready!(h2.poll_trailers_with_order(cx)) {
                     Ok(t) => {
                         ping.record_non_data();
-                        Poll::Ready(Ok(t.map(Frame::trailers)).transpose())
+                        let t = t.map(|(trailers, order)| {
+                            if let Some(raw) = raw_trailers {
+                                crate::proto::h2::record_trailers(raw, &trailers, order);
+                            }
+                            Frame::trailers(trailers)
+                        });
+                        Poll::Ready(Ok(t).transpose())
                     }
-                    Err(e) => {
-                        if let Some(h2::Reason::NO_ERROR) = e.reason() {
-                            // Same as above, a RST_STREAM with NO_ERROR indicates an early
-                            // response, and should cause reading the trailers to stop, but
-                            // not fail it:
-                            Poll::Ready(None)
-                        } else {
-                            Poll::Ready(Some(Err(crate::Error::new_h2(e))))
-                        }
-                    }
+                    Err(e) => Poll::Ready(Some(Err(crate::Error::new_h2(e)))),
                 }
             }
 
@@ -388,29 +384,12 @@ impl Sender {
             .map_err(|_| crate::Error::new_closed())
     }
 
-    /// Send trailers on trailers channel.
-    #[allow(unused)]
-    #[allow(clippy::unused_async_trait_impl)]
-    pub(crate) async fn send_trailers(&mut self, trailers: HeaderMap) -> crate::Result<()> {
-        let tx = match self.trailers_tx.take() {
-            Some(tx) => tx,
-            None => return Err(crate::Error::new_closed()),
-        };
-        tx.send(trailers).map_err(|_| crate::Error::new_closed())
-    }
-
     /// Try to send data on this channel.
     ///
     /// # Errors
     ///
     /// Returns `Err(Bytes)` if the channel could not (currently) accept
     /// another `Bytes`.
-    ///
-    /// # Note
-    ///
-    /// This is mostly useful for when trying to send from some other thread
-    /// that doesn't have an async context. If in an async context, prefer
-    /// `send_data()` instead.
     #[cfg(feature = "http1")]
     pub(crate) fn try_send_data(&mut self, chunk: Bytes) -> Result<(), Bytes> {
         self.data_tx
@@ -484,7 +463,7 @@ mod tests {
         // the size by too much.
 
         let body_size = mem::size_of::<Incoming>();
-        let body_expected_size = mem::size_of::<u64>() * 5;
+        let body_expected_size = mem::size_of::<u64>() * 6;
         assert!(
             body_size <= body_expected_size,
             "Body size = {} <= {}",

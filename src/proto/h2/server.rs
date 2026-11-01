@@ -1,12 +1,15 @@
 use std::error::Error as StdError;
 use std::future::Future;
 use std::pin::Pin;
-use std::task::{Context, Poll};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::task::{Context, Poll, Wake, Waker};
 use std::time::Duration;
 
-use bytes::Bytes;
+use atomic_waker::AtomicWaker;
+use bytes::{Buf, Bytes};
 use futures_core::ready;
-use h2::server::{Connection, Handshake, SendResponse};
+use h2::server::{Connection, Handshake, SendPushedResponse, SendResponse};
 use h2::{Reason, RecvStream};
 use http::{Method, Request};
 use pin_project_lite::pin_project;
@@ -16,11 +19,13 @@ use crate::body::{Body, Incoming as IncomingBody};
 use crate::common::date;
 use crate::common::io::Compat;
 use crate::common::time::Time;
-use crate::ext::Protocol;
+#[cfg(feature = "http1")]
+use crate::ext::OriginalHeaderOrder;
+use crate::ext::{Http2PushStream, Http2Pushes, InformationalReceiver, Protocol, RawTrailers};
 use crate::headers;
 use crate::proto::h2::ping::Recorder;
 use crate::proto::Dispatched;
-use crate::rt::bounds::{Http2ServerConnExec, Http2UpgradedExec};
+use crate::rt::bounds::{Http2PushExec, Http2ServerConnExec, Http2UpgradedExec};
 use crate::rt::{Read, Write};
 use crate::service::HttpService;
 
@@ -56,6 +61,13 @@ pub(crate) struct Config {
     pub(crate) header_table_size: Option<u32>,
     pub(crate) max_header_list_size: u32,
     pub(crate) date_header: bool,
+    pub(crate) informational: bool,
+    pub(crate) extended_connect_as_request: bool,
+    pub(crate) record_frames: Option<usize>,
+    pub(crate) deferred_preface: Option<h2::ext::DeferredPreface>,
+    pub(crate) leave_close_to_client: bool,
+    pub(crate) relayed_end: Option<h2::ext::RelayedEnd>,
+    pub(crate) serve_reset_requests: bool,
 }
 
 impl Default for Config {
@@ -75,6 +87,13 @@ impl Default for Config {
             max_send_buffer_size: DEFAULT_MAX_SEND_BUF_SIZE,
             max_header_list_size: DEFAULT_SETTINGS_MAX_HEADER_LIST_SIZE,
             date_header: true,
+            informational: false,
+            extended_connect_as_request: false,
+            record_frames: None,
+            deferred_preface: None,
+            leave_close_to_client: false,
+            relayed_end: None,
+            serve_reset_requests: false,
         }
     }
 }
@@ -90,7 +109,10 @@ pin_project! {
         service: S,
         state: State<T, B>,
         date_header: bool,
-        close_pending: bool
+        informational: bool,
+        extended_connect_as_request: bool,
+        close_pending: bool,
+        reset_requests: Option<ResetRequests>,
     }
 }
 
@@ -115,6 +137,34 @@ where
     conn: Connection<Compat<T>, SendBuf<B::Data>>,
     closing: Option<crate::Error>,
     date_header: bool,
+    informational: bool,
+    extended_connect_as_request: bool,
+    reset_requests: Option<ResetRequests>,
+}
+
+/// The requests a connection serves on after their clients reset their streams (see
+/// `Config::serve_reset_requests`): how many run, `max` at most.
+#[derive(Clone)]
+struct ResetRequests {
+    running: Arc<AtomicUsize>,
+    max: usize,
+}
+
+impl ResetRequests {
+    /// A place for one more, unless `max` run.
+    fn take(&self) -> Option<ResetRequest> {
+        let request = ResetRequest(Arc::clone(&self.running));
+        (self.running.fetch_add(1, Ordering::AcqRel) < self.max).then_some(request)
+    }
+}
+
+/// A request served on after its client reset its stream, until dropped.
+struct ResetRequest(Arc<AtomicUsize>);
+
+impl Drop for ResetRequest {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 impl<T, S, B, E> Server<T, S, B, E>
@@ -152,6 +202,18 @@ where
         if config.enable_connect_protocol {
             builder.enable_connect_protocol();
         }
+        if let Some(limit) = config.record_frames {
+            builder.record_frames(limit);
+        }
+        if let Some(preface) = config.deferred_preface.clone() {
+            builder.deferred_preface(preface);
+        }
+        if config.leave_close_to_client {
+            builder.leave_close_to_client();
+        }
+        if let Some(end) = config.relayed_end.clone() {
+            builder.relayed_end(end);
+        }
         let handshake = builder.handshake(Compat::new(io));
 
         let bdp = if config.adaptive_window {
@@ -178,7 +240,15 @@ where
             },
             service,
             date_header: config.date_header,
+            informational: config.informational,
+            extended_connect_as_request: config.extended_connect_as_request,
             close_pending: false,
+            reset_requests: config.serve_reset_requests.then(|| ResetRequests {
+                running: Arc::new(AtomicUsize::new(0)),
+                max: config
+                    .max_concurrent_streams
+                    .map_or(usize::MAX, |max| max as usize),
+            }),
         }
     }
 
@@ -224,6 +294,9 @@ where
                         conn,
                         closing: None,
                         date_header: me.date_header,
+                        informational: me.informational,
+                        extended_connect_as_request: me.extended_connect_as_request,
+                        reset_requests: me.reset_requests.clone(),
                     })
                 }
                 State::Serving(srv) => {
@@ -273,21 +346,34 @@ where
                         // Record the headers received
                         ping.record_non_data();
 
-                        let is_connect = req.method() == Method::CONNECT;
+                        let is_connect = req.method() == Method::CONNECT
+                            && !(self.extended_connect_as_request
+                                && req.extensions().get::<h2::ext::Protocol>().is_some());
                         let (mut parts, stream) = req.into_parts();
                         let (mut req, connect_parts) = if !is_connect {
+                            // Trailers may follow a body; record their field order.
+                            let raw_trailers = (!stream.is_end_stream()).then(|| {
+                                let raw = RawTrailers::default();
+                                parts.extensions.insert(raw.clone());
+                                raw
+                            });
                             (
                                 Request::from_parts(
                                     parts,
-                                    IncomingBody::h2(stream, content_length.into(), ping),
+                                    IncomingBody::h2(
+                                        stream,
+                                        content_length.into(),
+                                        ping,
+                                        raw_trailers,
+                                    ),
                                 ),
                                 None,
                             )
                         } else {
-                            if content_length.map_or(false, |len| len != 0) {
+                            if content_length.is_some_and(|len| len != 0) {
                                 warn!("h2 connect request with non-zero body not supported");
                                 respond.send_reset(h2::Reason::INTERNAL_ERROR);
-                                return Poll::Ready(Ok(()));
+                                continue;
                             }
                             let (pending, upgrade) = crate::upgrade::pending();
                             debug_assert!(parts.extensions.get::<OnUpgrade>().is_none());
@@ -305,13 +391,31 @@ where
                         if let Some(protocol) = req.extensions_mut().remove::<h2::ext::Protocol>() {
                             req.extensions_mut().insert(Protocol::from_inner(protocol));
                         }
+                        #[cfg(feature = "http1")]
+                        record_header_order(req.extensions_mut());
 
+                        let informational = self.informational.then(|| {
+                            let (tx, rx) = crate::ext::informational_channel();
+                            req.extensions_mut().insert(tx);
+                            rx
+                        });
+                        let stream_reset = self.reset_requests.is_some().then(|| {
+                            let reset = crate::ext::StreamReset::default();
+                            req.extensions_mut().insert(reset.clone());
+                            reset
+                        });
+
+                        let head = req.method() == Method::HEAD;
                         let fut = H2Stream::new(
                             service.call(req),
+                            head,
                             connect_parts,
                             respond,
                             self.date_header,
+                            informational,
                             exec.clone(),
+                            self.reset_requests.clone(),
+                            stream_reset,
                         );
 
                         exec.execute_h2stream(fut);
@@ -368,8 +472,19 @@ pin_project! {
         reply: SendResponse<SendBuf<B::Data>>,
         #[pin]
         state: H2StreamState<F, B>,
+        head: bool,
         date_header: bool,
+        informational: Option<InformationalReceiver>,
+        // The pushes to promise on the stream (see `Http2Pushes`).
+        pushes: Option<Http2PushStream<B>>,
+        turns: Vec<Arc<PushTurn>>,
         exec: E,
+        reset_requests: Option<ResetRequests>,
+        // Its client's reset, while the service runs on, which it tells the service.
+        reset: Option<(ResetRequest, Reason)>,
+        // How its client's connection ended, but for a reset, while the service runs on.
+        ended: Option<(ResetRequest, h2::Error)>,
+        stream_reset: Option<crate::ext::StreamReset>,
     }
 }
 
@@ -388,6 +503,10 @@ pin_project! {
             #[pin]
             pipe: PipeToSendStream<B>,
         },
+        // A bodiless response, sent once no more pushes can be promised on its stream.
+        Bodiless {
+            res: Option<::http::Response<()>>,
+        },
     }
 }
 
@@ -401,19 +520,227 @@ impl<F, B, E> H2Stream<F, B, E>
 where
     B: Body,
 {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         fut: F,
+        head: bool,
         connect_parts: Option<ConnectParts>,
         respond: SendResponse<SendBuf<B::Data>>,
         date_header: bool,
+        informational: Option<InformationalReceiver>,
         exec: E,
+        reset_requests: Option<ResetRequests>,
+        stream_reset: Option<crate::ext::StreamReset>,
     ) -> H2Stream<F, B, E> {
         H2Stream {
             reply: respond,
             state: H2StreamState::Service { fut, connect_parts },
+            head,
             date_header,
+            informational,
+            pushes: None,
+            turns: Vec::new(),
             exec,
+            reset_requests,
+            reset: None,
+            ended: None,
+            stream_reset,
         }
+    }
+}
+
+/// Records a received request's field order as the `OriginalHeaderOrder` the HTTP/1
+/// parser records, so a service sees repeats interleaved with other fields in place.
+#[cfg(feature = "http1")]
+fn record_header_order(extensions: &mut http::Extensions) {
+    if let Some(h2::ext::HeaderOrder(names)) = extensions.remove::<h2::ext::HeaderOrder>() {
+        let mut order = OriginalHeaderOrder::default();
+        for name in names {
+            order.append(name);
+        }
+        extensions.insert(order);
+    }
+}
+
+/// Encodes a response's fields in its `OriginalHeaderOrder`, as the HTTP/1 encoder does.
+#[cfg(feature = "http1")]
+fn apply_header_order(res: &mut http::Response<()>) {
+    if let Some(order) = res.extensions().get::<OriginalHeaderOrder>() {
+        let names = order.get_in_order().map(|(name, _)| name.clone()).collect();
+        res.extensions_mut().insert(h2::ext::HeaderOrder(names));
+    }
+}
+
+/// Sends the interim (1xx) heads the service queued so far, while the stream has room to
+/// queue them, so that a client reading none of them holds the service's sends back.
+fn send_informational<B: Buf>(
+    reply: &mut SendResponse<B>,
+    informational: &mut Option<InformationalReceiver>,
+    cx: &mut Context<'_>,
+) {
+    let Some(rx) = informational else {
+        return;
+    };
+    while reply.poll_queue_room(cx).is_ready() {
+        let Poll::Ready(Some(res)) = rx.poll_recv(cx) else {
+            return;
+        };
+        send_interim(reply, res);
+    }
+}
+
+fn send_interim<B: Buf>(reply: &mut SendResponse<B>, res: ::http::Response<()>) {
+    #[cfg(feature = "http1")]
+    let mut res = res;
+    #[cfg(feature = "http1")]
+    apply_header_order(&mut res);
+    if let Err(_e) = reply.send_informational(res) {
+        debug!("send informational error: {}", _e);
+    }
+}
+
+/// A response's head to send, as the client is to see it, and its body.
+fn response_head<B>(res: Response<B>, date_header: bool) -> (::http::Response<()>, B) {
+    let (head, body) = res.into_parts();
+    let mut res = ::http::Response::from_parts(head, ());
+    #[cfg(feature = "http1")]
+    apply_header_order(&mut res);
+    super::strip_connection_headers(res.headers_mut(), super::MessageKind::Response);
+
+    // set Date header if it isn't already set if instructed
+    if date_header {
+        res.headers_mut()
+            .entry(::http::header::DATE)
+            .or_insert_with(date::update_and_header_value);
+    }
+    (res, body)
+}
+
+/// Sets a response's Content-Length from its body and tells whether it ends at its head, as
+/// the HTTP/1 server does: a response to a HEAD request, a 204 and a 304 carry no content,
+/// and only the HEAD one is given the length its body tells.
+fn ends_at_head<B: Body>(res: &mut ::http::Response<()>, body: &B, head: bool) -> bool {
+    let no_content = matches!(
+        res.status(),
+        ::http::StatusCode::NO_CONTENT | ::http::StatusCode::NOT_MODIFIED
+    );
+    if !body.is_end_stream() && !no_content {
+        // automatically set Content-Length from body...
+        if let Some(len) = body.size_hint().exact() {
+            headers::set_content_length_if_missing(res.headers_mut(), len);
+        }
+    }
+    body.is_end_stream() || head || no_content
+}
+
+/// Promises the pushes queued so far on `reply`'s stream, each response sent by a task of its
+/// own (its turn kept in `turns`), and tells whether the stream's end waits: more may come,
+/// or a promised one's task has yet to send what it has ready. A push the client can't take
+/// is dropped.
+fn relay_pushes<B, E>(
+    reply: &mut SendResponse<SendBuf<B::Data>>,
+    pushes: &mut Option<Http2PushStream<B>>,
+    turns: &mut Vec<Arc<PushTurn>>,
+    exec: &E,
+    date_header: bool,
+    cx: &mut Context<'_>,
+) -> bool
+where
+    B: Body,
+    E: Http2PushExec<B>,
+{
+    let mut budget = 32;
+    let more = match pushes {
+        Some(stream) => loop {
+            if budget == 0 {
+                cx.waker().wake_by_ref();
+                break true;
+            }
+            budget -= 1;
+            match stream.as_mut().poll_next(cx) {
+                Poll::Ready(Some(push)) => {
+                    let head = push.request.method() == Method::HEAD;
+                    match reply.push_request(push.request) {
+                        Ok(reply) => {
+                            let turn = PushTurn::new();
+                            turns.push(Arc::clone(&turn));
+                            exec.execute_push(H2Push {
+                                reply,
+                                state: H2PushState::Response { fut: push.response },
+                                date_header,
+                                head,
+                                relayed: false,
+                                turn: PushTurnHeld(turn),
+                            });
+                        }
+                        Err(_e) => {
+                            debug!("push promise error: {}", _e);
+                        }
+                    }
+                }
+                Poll::Ready(None) => {
+                    *pushes = None;
+                    break false;
+                }
+                Poll::Pending => break true,
+            }
+        },
+        None => false,
+    };
+    turns.retain(|turn| !turn.done.load(Ordering::Acquire));
+    for turn in turns.iter() {
+        turn.stream.register(cx.waker());
+    }
+    more || turns.iter().any(|turn| turn.busy())
+}
+
+/// A pushed response's progress, as the end of the stream it was promised on waits for it:
+/// until its task is done, or was polled since it was last woken and what it sent went out,
+/// what it has ready goes out ahead of that end, as the origin sent it ahead.
+struct PushTurn {
+    woken: AtomicUsize,
+    polled: AtomicUsize,
+    done: AtomicBool,
+    task: AtomicWaker,
+    stream: AtomicWaker,
+}
+
+impl PushTurn {
+    fn new() -> Arc<Self> {
+        Arc::new(PushTurn {
+            // Not yet polled, it has its response to send.
+            woken: AtomicUsize::new(1),
+            polled: AtomicUsize::new(0),
+            done: AtomicBool::new(false),
+            task: AtomicWaker::new(),
+            stream: AtomicWaker::new(),
+        })
+    }
+
+    fn busy(&self) -> bool {
+        !self.done.load(Ordering::Acquire)
+            && self.woken.load(Ordering::Acquire) != self.polled.load(Ordering::Acquire)
+    }
+}
+
+impl Wake for PushTurn {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.woken.fetch_add(1, Ordering::AcqRel);
+        self.task.wake();
+    }
+}
+
+/// A push task's [`PushTurn`], done once the task drops it.
+struct PushTurnHeld(Arc<PushTurn>);
+
+impl Drop for PushTurnHeld {
+    fn drop(&mut self) {
+        self.0.done.store(true, Ordering::Release);
+        self.0.stream.wake();
     }
 }
 
@@ -433,10 +760,10 @@ macro_rules! reply {
 impl<F, B, Ex, E> H2Stream<F, B, Ex>
 where
     F: Future<Output = Result<Response<B>, E>>,
-    B: Body,
+    B: Body + 'static,
     B::Data: 'static,
     B::Error: Into<Box<dyn StdError + Send + Sync>>,
-    Ex: Http2UpgradedExec<B::Data>,
+    Ex: Http2UpgradedExec<B::Data> + Http2PushExec<B>,
     E: Into<Box<dyn StdError + Send + Sync>>,
 {
     fn poll2(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<crate::Result<()>> {
@@ -447,17 +774,66 @@ where
                     fut: h,
                     connect_parts,
                 } => {
-                    let res = match h.poll(cx) {
+                    if me.reset.is_none() && me.ended.is_none() {
+                        // Before polling the service, so that it sees its StreamReset marked,
+                        // check if the client has sent a RST_STREAM frame which would cancel
+                        // the current request.
+                        let reset = match me.reply.poll_reset(cx) {
+                            // Its connection ended, but for a reset: the service runs on
+                            // too, so that the request the client sent before goes on.
+                            Poll::Ready(Err(e))
+                                if me.reset_requests.is_some()
+                                    && matches!(
+                                        e.get_io().map(std::io::Error::kind),
+                                        Some(kind) if kind != std::io::ErrorKind::ConnectionReset
+                                    ) =>
+                            {
+                                debug!("stream's connection ended: {}", e);
+                                let Some(request) =
+                                    me.reset_requests.as_ref().and_then(ResetRequests::take)
+                                else {
+                                    return Poll::Ready(Err(crate::Error::new_h2(e)));
+                                };
+                                *me.ended = Some((request, e));
+                                *me.informational = None;
+                                if let Some(stream_reset) = me.stream_reset.as_ref() {
+                                    stream_reset.reset(Reason::CANCEL.into());
+                                }
+                                Poll::Pending
+                            }
+                            reset => reset.map_err(crate::Error::new_h2)?,
+                        };
+                        if let Poll::Ready(reason) = reset {
+                            debug!("stream received RST_STREAM: {:?}", reason);
+                            match me.reset_requests.as_ref().and_then(ResetRequests::take) {
+                                Some(request) => {
+                                    *me.reset = Some((request, reason));
+                                    // Its interim heads go nowhere either.
+                                    *me.informational = None;
+                                    if let Some(stream_reset) = me.stream_reset.as_ref() {
+                                        stream_reset.reset(reason.into());
+                                    }
+                                }
+                                None => {
+                                    return Poll::Ready(Err(crate::Error::new_h2(reason.into())))
+                                }
+                            }
+                        }
+                    }
+                    let mut res = match h.poll(cx) {
+                        // The client reset the stream: the response goes nowhere.
+                        Poll::Ready(_) if me.reset.is_some() => {
+                            let (_, reason) = me.reset.take().expect("the stream was reset");
+                            return Poll::Ready(Err(crate::Error::new_h2(reason.into())));
+                        }
+                        // Nor once its connection ended.
+                        Poll::Ready(_) if me.ended.is_some() => {
+                            let (_, ended) = me.ended.take().expect("the connection ended");
+                            return Poll::Ready(Err(crate::Error::new_h2(ended)));
+                        }
                         Poll::Ready(Ok(r)) => r,
                         Poll::Pending => {
-                            // Response is not yet ready, so we want to check if the client has sent a
-                            // RST_STREAM frame which would cancel the current request.
-                            if let Poll::Ready(reason) =
-                                me.reply.poll_reset(cx).map_err(crate::Error::new_h2)?
-                            {
-                                debug!("stream received RST_STREAM: {:?}", reason);
-                                return Poll::Ready(Err(crate::Error::new_h2(reason.into())));
-                            }
+                            send_informational(me.reply, me.informational, cx);
                             return Poll::Pending;
                         }
                         Poll::Ready(Err(e)) => {
@@ -468,24 +844,24 @@ where
                         }
                     };
 
-                    let (head, body) = res.into_parts();
-                    let mut res = ::http::Response::from_parts(head, ());
-                    super::strip_connection_headers(
-                        res.headers_mut(),
-                        super::MessageKind::Response,
-                    );
-
-                    // set Date header if it isn't already set if instructed
-                    if *me.date_header {
-                        res.headers_mut()
-                            .entry(::http::header::DATE)
-                            .or_insert_with(date::update_and_header_value);
+                    // Interim heads queued before the final response still precede it, and
+                    // those queued after are refused.
+                    if let Some(mut rx) = me.informational.take() {
+                        for res in rx.close() {
+                            send_interim(me.reply, res);
+                        }
                     }
+
+                    *me.pushes = res
+                        .extensions_mut()
+                        .remove::<Http2Pushes<B>>()
+                        .and_then(|pushes| pushes.take());
+                    let (mut res, body) = response_head(res, *me.date_header);
 
                     if let Some(connect_parts) = connect_parts.take() {
                         if res.status().is_success() {
                             if headers::content_length_parse_all(res.headers())
-                                .map_or(false, |len| len != 0)
+                                .is_some_and(|len| len != 0)
                             {
                                 warn!("h2 successful response to CONNECT request with body not supported");
                                 me.reply.send_reset(h2::Reason::INTERNAL_ERROR);
@@ -512,23 +888,40 @@ where
                         }
                     }
 
-                    if !body.is_end_stream() {
-                        // automatically set Content-Length from body...
-                        if let Some(len) = body.size_hint().exact() {
-                            headers::set_content_length_if_missing(res.headers_mut(), len);
-                        }
-
+                    // The pushes queued so far are promised ahead of the response.
+                    let pushing =
+                        relay_pushes(me.reply, me.pushes, me.turns, me.exec, *me.date_header, cx);
+                    if !ends_at_head(&mut res, &body, *me.head) {
+                        let raw_trailers = res.extensions().get::<RawTrailers>().cloned();
                         let body_tx = reply!(me, res, false);
                         H2StreamState::Body {
-                            pipe: PipeToSendStream::new(body, body_tx),
+                            pipe: PipeToSendStream::new(body, body_tx, raw_trailers),
                         }
+                    } else if pushing {
+                        H2StreamState::Bodiless { res: Some(res) }
                     } else {
                         reply!(me, res, true);
                         return Poll::Ready(Ok(()));
                     }
                 }
-                H2StreamStateProj::Body { pipe } => {
+                H2StreamStateProj::Body { mut pipe } => {
+                    let pushing =
+                        relay_pushes(me.reply, me.pushes, me.turns, me.exec, *me.date_header, cx);
+                    pipe.as_mut().hold_end(pushing);
                     return pipe.poll(cx);
+                }
+                H2StreamStateProj::Bodiless { res } => {
+                    if relay_pushes(me.reply, me.pushes, me.turns, me.exec, *me.date_header, cx) {
+                        if let Poll::Ready(reason) =
+                            me.reply.poll_reset(cx).map_err(crate::Error::new_h2)?
+                        {
+                            debug!("stream received RST_STREAM: {:?}", reason);
+                            return Poll::Ready(Err(crate::Error::new_h2(reason.into())));
+                        }
+                        return Poll::Pending;
+                    }
+                    reply!(me, res.take().expect("polled after complete"), true);
+                    return Poll::Ready(Ok(()));
                 }
             };
             me.state.set(next);
@@ -539,10 +932,10 @@ where
 impl<F, B, Ex, E> Future for H2Stream<F, B, Ex>
 where
     F: Future<Output = Result<Response<B>, E>>,
-    B: Body,
+    B: Body + 'static,
     B::Data: 'static,
     B::Error: Into<Box<dyn StdError + Send + Sync>>,
-    Ex: Http2UpgradedExec<B::Data>,
+    Ex: Http2UpgradedExec<B::Data> + Http2PushExec<B>,
     E: Into<Box<dyn StdError + Send + Sync>>,
 {
     type Output = ();
@@ -553,5 +946,126 @@ where
                 debug!("stream error: {}", _e);
             }
         })
+    }
+}
+
+pin_project! {
+    /// Sends a pushed response on its promised stream.
+    #[allow(missing_debug_implementations)]
+    pub struct H2Push<B>
+    where
+        B: Body,
+    {
+        reply: SendPushedResponse<SendBuf<B::Data>>,
+        #[pin]
+        state: H2PushState<B>,
+        date_header: bool,
+        head: bool,
+        relayed: bool,
+        turn: PushTurnHeld,
+    }
+}
+
+pin_project! {
+    #[project = H2PushStateProj]
+    enum H2PushState<B>
+    where
+        B: Body,
+    {
+        Response {
+            fut: Pin<Box<dyn Future<Output = Result<Response<B>, Box<dyn StdError + Send + Sync>>> + Send>>,
+        },
+        Body {
+            #[pin]
+            pipe: PipeToSendStream<B>,
+        },
+    }
+}
+
+impl<B> Future for H2Push<B>
+where
+    B: Body,
+    B::Data: 'static,
+    B::Error: Into<Box<dyn StdError + Send + Sync>>,
+{
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let turn = Arc::clone(&self.turn.0);
+        turn.task.register(cx.waker());
+        let woken = turn.woken.load(Ordering::Acquire);
+        let waker = Waker::from(Arc::clone(&turn));
+        let cx = &mut Context::from_waker(&waker);
+        if !self.relayed {
+            let relayed = self.as_mut().relay(cx).is_ready();
+            *self.as_mut().project().relayed = relayed;
+        }
+        let me = self.project();
+        // What it sent goes out ahead of what the stream it was promised on sends next.
+        if me.reply.poll_flushed(cx).is_pending() {
+            return Poll::Pending;
+        }
+        turn.polled.store(woken, Ordering::Release);
+        turn.stream.wake();
+        if *me.relayed {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    }
+}
+
+impl<B> H2Push<B>
+where
+    B: Body,
+    B::Data: 'static,
+    B::Error: Into<Box<dyn StdError + Send + Sync>>,
+{
+    fn relay(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let mut me = self.project();
+        loop {
+            let next = match me.state.as_mut().project() {
+                H2PushStateProj::Response { fut } => {
+                    let res = match fut.as_mut().poll(cx) {
+                        Poll::Ready(Ok(res)) => res,
+                        Poll::Pending => {
+                            if let Poll::Ready(_reason) = me.reply.poll_reset(cx) {
+                                debug!("pushed stream received RST_STREAM: {:?}", _reason);
+                                return Poll::Ready(());
+                            }
+                            return Poll::Pending;
+                        }
+                        Poll::Ready(Err(e)) => {
+                            let err = crate::Error::new_user_service(e);
+                            debug!("pushed response errored: {}", err);
+                            me.reply.send_reset(err.h2_reason());
+                            return Poll::Ready(());
+                        }
+                    };
+                    let (mut res, body) = response_head(res, *me.date_header);
+                    let eos = ends_at_head(&mut res, &body, *me.head);
+                    let raw_trailers = res.extensions().get::<RawTrailers>().cloned();
+                    match me.reply.send_response(res, eos) {
+                        Ok(_) if eos => return Poll::Ready(()),
+                        Ok(body_tx) => H2PushState::Body {
+                            pipe: PipeToSendStream::new(body, body_tx, raw_trailers),
+                        },
+                        Err(_e) => {
+                            debug!("send pushed response error: {}", _e);
+                            me.reply.send_reset(Reason::INTERNAL_ERROR);
+                            return Poll::Ready(());
+                        }
+                    }
+                }
+                H2PushStateProj::Body { pipe } => {
+                    return pipe.poll(cx).map(|res| {
+                        if let Err(_e) = res {
+                            debug!("pushed stream error: {}", _e);
+                        }
+                    });
+                }
+            };
+            me.state.set(next);
+        }
     }
 }
