@@ -260,7 +260,7 @@ ffi_fn! {
     /// This returns `NULL` if allocating a new buffer fails.
     fn hyper_buf_copy(buf: *const u8, len: size_t) -> *mut hyper_buf {
         let slice = unsafe {
-            std::slice::from_raw_parts(buf, len)
+            super::slice_from_raw(buf, len)
         };
         Box::into_raw(Box::new(hyper_buf(Bytes::copy_from_slice(slice))))
     } ?= ptr::null_mut()

@@ -267,12 +267,16 @@ impl WeakExec {
     pub(crate) fn new() -> Self {
         WeakExec(Weak::new())
     }
+
+    pub(crate) fn is_alive(&self) -> bool {
+        self.0.strong_count() > 0
+    }
 }
 
 impl<F> crate::rt::Executor<F> for WeakExec
 where
     F: Future + Send + 'static,
-    F::Output: Send + Sync + AsTaskType,
+    F::Output: IntoDynTaskType + Send + Sync + 'static,
 {
     fn execute(&self, fut: F) {
         if let Some(exec) = self.0.upgrade() {

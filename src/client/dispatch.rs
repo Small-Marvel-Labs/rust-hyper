@@ -281,20 +281,18 @@ impl<T, U> Callback<T, U> {
         }
     }
 
-    pub(crate) fn send(mut self, val: Result<U, TrySendError<T>>) {
+    pub(crate) fn send(mut self, val: Result<U, TrySendError<T>>) -> bool {
         match &mut self {
-            Callback::Retry(tx) => {
-                let _ = tx
-                    .take()
-                    .expect("callback sender not dropped before send")
-                    .send(val);
-            }
-            Callback::NoRetry(tx) => {
-                let _ = tx
-                    .take()
-                    .expect("callback sender not dropped before send")
-                    .send(val.map_err(|e| e.error));
-            }
+            Callback::Retry(tx) => tx
+                .take()
+                .expect("callback sender not dropped before send")
+                .send(val)
+                .is_ok(),
+            Callback::NoRetry(tx) => tx
+                .take()
+                .expect("callback sender not dropped before send")
+                .send(val.map_err(|e| e.error))
+                .is_ok(),
         }
     }
 }
@@ -358,7 +356,10 @@ where
 
         match Pin::new(&mut this.when).poll(cx) {
             Poll::Ready(Ok(res)) => {
-                call_back.send(Ok(res));
+                if !call_back.send(Ok(res)) {
+                    trace!("send_when canceled");
+                    this.when.as_mut().cancel();
+                }
                 Poll::Ready(())
             }
             Poll::Pending => {

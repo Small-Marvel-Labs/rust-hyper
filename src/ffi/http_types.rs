@@ -106,7 +106,7 @@ ffi_fn! {
     /// Set the HTTP Method of the request.
     fn hyper_request_set_method(req: *mut hyper_request, method: *const u8, method_len: size_t) -> hyper_code {
         let bytes = unsafe {
-            std::slice::from_raw_parts(method, method_len as usize)
+            super::slice_from_raw(method, method_len as usize)
         };
         let req = non_null!(&mut *req ?= hyper_code::HYPERE_INVALID_ARG);
         match Method::from_bytes(bytes) {
@@ -138,7 +138,7 @@ ffi_fn! {
     /// To set each slot explicitly, use `hyper_request_set_uri_parts`.
     fn hyper_request_set_uri(req: *mut hyper_request, uri: *const u8, uri_len: size_t) -> hyper_code {
         let bytes = unsafe {
-            std::slice::from_raw_parts(uri, uri_len as usize)
+            super::slice_from_raw(uri, uri_len as usize)
         };
         let req = non_null!(&mut *req ?= hyper_code::HYPERE_INVALID_ARG);
         match Uri::from_maybe_shared(bytes) {
@@ -537,7 +537,7 @@ ffi_fn! {
         match unsafe { raw_name_value(name, name_len, value, value_len) } {
             Ok((name, value, orig_name)) => {
                 headers.headers.append(&name, value);
-                headers.orig_casing.append(&name, orig_name.clone());
+                headers.orig_casing.append_parsed(&name, orig_name.clone());
                 headers.orig_order.append(name);
                 hyper_code::HYPERE_OK
             }
@@ -562,13 +562,13 @@ unsafe fn raw_name_value(
     value: *const u8,
     value_len: size_t,
 ) -> Result<(HeaderName, HeaderValue, Bytes), hyper_code> {
-    let name = std::slice::from_raw_parts(name, name_len);
+    let name = super::slice_from_raw(name, name_len);
     let orig_name = Bytes::copy_from_slice(name);
     let name = match HeaderName::from_bytes(name) {
         Ok(name) => name,
         Err(_) => return Err(hyper_code::HYPERE_INVALID_ARG),
     };
-    let value = std::slice::from_raw_parts(value, value_len);
+    let value = super::slice_from_raw(value, value_len);
     let value = match HeaderValue::from_bytes(value) {
         Ok(val) => val,
         Err(_) => return Err(hyper_code::HYPERE_INVALID_ARG),

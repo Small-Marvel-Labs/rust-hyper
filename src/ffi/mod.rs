@@ -91,6 +91,22 @@ static VERSION_CSTR: &str = concat!(env!("CARGO_PKG_VERSION"), "\0");
 // https://github.com/rust-lang/rust/issues/88345
 type size_t = usize;
 
+unsafe fn slice_from_raw<'a>(ptr: *const u8, len: size_t) -> &'a [u8] {
+    if len == 0 {
+        &[]
+    } else {
+        std::slice::from_raw_parts(ptr, len)
+    }
+}
+
+unsafe fn slice_from_raw_mut<'a>(ptr: *mut u8, len: size_t) -> &'a mut [u8] {
+    if len == 0 {
+        &mut []
+    } else {
+        std::slice::from_raw_parts_mut(ptr, len)
+    }
+}
+
 ffi_fn! {
     /// Returns a static ASCII (null terminated) string of the hyper version.
     fn hyper_version() -> *const std::ffi::c_char {
